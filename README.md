@@ -55,13 +55,18 @@ Docker Hub는 로그인하지 않은 다운로드에 횟수 제한이 있습니�
 ```bash
 docker run -d --name mcp-gateway --restart unless-stopped \
   -p 8080:8080 -p 127.0.0.1:8081:8081 \
-  -e ADMIN_PORT=8081 -e PUBLIC_URL=https://gw.example.com -e TRUST_PROXY=true \
+  -e PUBLIC_URL=https://gw.example.com \
   -v mcp-gateway-data:/data \
   ghcr.io/yjinchoi/mcp-gateway:latest
 docker logs mcp-gateway | grep -A3 "Initial admin"     # 1회용 관리자 비밀번호
 ```
 
 - Docker Hub 이미지를 쓰려면 마지막 줄을 `yjinchoi/mcp-gateway:latest` 로 바꾸세요.
+- 이미지에 기본값이 들어 있어 보통 **`PUBLIC_URL` 만 넣으면 됩니다**(0.3.0 이상). 기본값은 다음과 같습니다.
+  - `ADMIN_PORT=8081`: 관리 UI 분리
+  - `TRUST_PROXY=true`
+  - `COOKIE_SECURE=auto`
+  - `PUID`/`PGID` 비움: `/data` 소유자로 실행
 - 이 방식은 HTTPS를 직접 제공하지 않습니다. 앞단에 리버스 프록시(TLS)를 두세요.
 - 프록시가 없다면 아래 「운영 배포」의 compose 구성을 쓰세요. Caddy가 인증서를 자동으로 발급합니다.
 
@@ -91,38 +96,34 @@ claude mcp add --transport http demo http://localhost:8080/mcp/<slug> --header "
 ### 데이터 폴더와 실행 사용자 (NAS 포함)
 
 - 데이터는 컨테이너의 `/data` 에 저장됩니다. Docker 볼륨이나 호스트 폴더를 연결하세요.
-- **Gateway는 root로 실행되지 않습니다.**
-  - 컨테이너는 root로 시작해 `/data` 권한만 맞춘 뒤, `PUID:PGID`(기본 `1000:1000`) 사용자로 내려가서 실행됩니다.
+  - **컨테이너를 다시 만들 때도 같은 폴더를 연결해야** 설정과 토큰이 유지됩니다.
+- **Gateway는 root로 실행되지 않습니다.** 컨테이너는 root로 시작해 실행 사용자를 정하고 `/data` 권한을 맞춘 뒤, 그 사용자로 내려가 실행됩니다.
+  - `PUID`/`PGID` 가 비어 있으면(기본) **`/data` 폴더의 소유자로 실행** 합니다. NAS 공유 폴더는 소유자를 바꾸지 않고 그대로 씁니다.
+  - 폴더 소유자가 root이면 `1000:1000` 으로 실행하고 폴더 소유자를 그쪽으로 맞춥니다.
+  - `PUID`/`PGID` 에 값을 넣으면 그 uid/gid로 실행합니다.
   - `--user`(compose의 `user:`)로 직접 사용자를 지정하면 이 단계를 건너뜁니다. 이때는 그 사용자가 `/data` 에 쓸 수 있어야 합니다.
-- **NAS 공유 폴더를 연결할 때**(Synology·QNAP 등)는 `PUID`/`PGID` 를 그 폴더 소유자(NAS 계정)의 uid/gid로 주세요.
-  - 이렇게 하면 폴더 소유자를 바꾸지 않고 그대로 씁니다.
-  - 주지 않으면 폴더 소유자를 `1000:1000` 으로 바꿉니다.
 - **보안 옵션을 쓸 때**: `cap_drop: [ALL]` 로 권한을 모두 뺀다면, 시작 단계에 필요한 `cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]` 를 함께 주세요. 저장소의 compose 파일에는 들어 있습니다.
   - 이 권한은 시작 스크립트만 씁니다. Gateway 프로세스는 일반 사용자라 권한이 없습니다.
 
 #### Synology NAS (Container Manager)
 
 1. **폴더 만들기**: File Station에서 데이터 폴더를 만듭니다. 예: `docker/mcp-gateway`
-2. **NAS 계정의 uid/gid 확인**: SSH로 접속해 `id 사용자이름` 을 실행합니다. 예: `uid=1026(me) gid=100(users)`
-3. **이미지 받기**: Container Manager → 레지스트리에서 `yjinchoi/mcp-gateway` 를 받습니다. 또는 이미지 → 추가 → URL에서 `ghcr.io/yjinchoi/mcp-gateway` 를 입력합니다.
-4. **컨테이너 만들기**:
+2. **이미지 받기**: Container Manager → 레지스트리에서 `yjinchoi/mcp-gateway` 를 받습니다. 또는 이미지 → 추가 → URL에서 `ghcr.io/yjinchoi/mcp-gateway` 를 입력합니다.
+3. **컨테이너 만들기**:
    - **포트**: 로컬 포트 `8080` → 컨테이너 `8080`, 로컬 포트 `8081` → 컨테이너 `8081`
      - 8081(관리 UI)은 공유기에서 포트 포워딩하지 마세요.
-     - 외부 공개는 DSM 「로그인 포털 → 고급 → 역방향 프록시」로 HTTPS → `localhost:8080` 을 연결하고, 사용자 지정 헤더에서 **WebSocket** 을 추가하세요.
    - **볼륨**: `docker/mcp-gateway` → `/data`
-   - **환경 변수**:
-
-     | 변수 | 값 |
-     |---|---|
-     | `PUID` / `PGID` | 2번에서 확인한 uid / gid (예: `1026` / `100`) |
-     | `ADMIN_PORT` | `8081` |
-     | `PUBLIC_URL` | 예: `https://gw.내도메인` |
-     | `TRUST_PROXY` | `true` |
-     | `ADMIN_PASSWORD` | 처음 관리자 비밀번호. 비우면 로그에 1회용 비밀번호가 출력됩니다 |
-
-5. **관리 UI 열기**: 같은 네트워크에서 `http://NAS주소:8081` 로 접속합니다.
-   - HTTPS가 아니면 로그인 쿠키가 막히므로, 환경 변수에 `COOKIE_SECURE=false` 를 넣어야 합니다.
-   - 이 설정은 관리 포트를 외부에 열지 않는 경우에만 쓰세요.
+   - **환경 변수**: 이미지 기본값이 미리 채워져 있습니다. **`PUBLIC_URL` 만 입력** 하면 됩니다.
+     - 예: `https://gw.내도메인` 또는 `https://<NAS>.<tailnet>.ts.net`
+     - 끝에 `/` 를 붙이지 않습니다.
+     - 처음 관리자 비밀번호를 정하려면 `ADMIN_PASSWORD` 를 추가합니다. 없으면 로그에 1회용 비밀번호가 출력됩니다.
+4. **관리 UI 열기**
+   - 같은 네트워크에서 `http://NAS주소:8081` 로 접속합니다.
+   - `COOKIE_SECURE=auto` 라 HTTP 내부망 접속에서도 로그인됩니다.
+   - HTTPS로 접속하면 HTTPS 전용 쿠키를 씁니다.
+5. **외부(HTTPS) 공개**: 둘 중 하나를 씁니다.
+   - **Tailscale Serve**: `tailscale serve --bg http://127.0.0.1:8080`. 관리 UI까지 HTTPS로 쓰려면 `--https=8443 http://127.0.0.1:8081` 도 엽니다.
+   - **DSM 역방향 프록시**: HTTPS → `localhost:8080` 으로 연결하고, 사용자 지정 헤더에서 **WebSocket** 을 추가합니다.
 
 ## 운영 배포 (HTTPS)
 
@@ -151,11 +152,11 @@ docker compose up -d
 | 변수 | 기본값 | 설명 |
 |---|---|---|
 | `PORT` | 8080 | 공개 포트 (MCP·터널) |
-| `PUID` / `PGID` | 1000 / 1000 | Gateway를 실행할 uid/gid. `/data` 소유자로 맞추면 NAS 폴더 권한을 바꾸지 않음 |
-| `ADMIN_PORT` | (없음) | 관리 UI·API 전용 포트. 비우면 공개 포트에서 함께 제공 |
-| `PUBLIC_URL` | 요청 Host | UI에 표시할 외부 URL |
-| `TRUST_PROXY` | false | 리버스 프록시 뒤에 있을 때 `true` (한 단계만 신뢰) |
-| `COOKIE_SECURE` | true | 관리 쿠키 Secure 속성. 로컬 HTTP 시험에서만 `false` |
+| `PUID` / `PGID` | (비움) | Gateway를 실행할 uid/gid. 비우면 `/data` 소유자(root면 1000:1000) |
+| `ADMIN_PORT` | 8081 (이미지) | 관리 UI·API 전용 포트. `PORT` 와 같은 값을 주면 공개 포트에서 함께 제공 |
+| `PUBLIC_URL` | (비움) | **외부 접속 주소**(예: `https://gw.example.com`). 앱 터널·MCP·파일 중계 URL의 기준. 비우면 요청 주소로 추측하고 관리 UI에 경고 |
+| `TRUST_PROXY` | true (이미지) | 리버스 프록시 한 단계를 신뢰해 실제 클라이언트 IP를 기록. 프록시 없이 인터넷에 직접 노출할 때는 `false` |
+| `COOKIE_SECURE` | auto | 관리 쿠키. `auto` 는 HTTPS 페이지에서 Secure 쿠키, HTTP 페이지에서 일반 쿠키. `true` 는 HTTPS 전용 |
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | admin / (자동 생성) | 빈 DB에서 처음 만드는 관리자 |
 | `ADMIN_SESSION_TTL_HOURS` | 12 | 관리자 로그인 최대 유지 시간 (2시간 미사용 시 만료) |
 | `REQUEST_TIMEOUT_MS` | 60000 | 앱 응답 시간 한도 기본값 (서버별로 변경 가능) |

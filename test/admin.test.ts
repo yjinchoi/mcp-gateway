@@ -144,6 +144,38 @@ describe('admin API', () => {
     }
   });
 
+  it('picks the cookie flavour from the page scheme when COOKIE_SECURE=auto', async () => {
+    const g = await startGateway({ cookieSecure: 'auto', initialAdminPassword: 'auto-cookie-password' });
+    try {
+      await g.rt.auth.bootstrap();
+      const u = new URL(g.base);
+      const call = (method: string, p: string, headers: Record<string, string>, body?: string) =>
+        new Promise<{ status: number; headers: http.IncomingHttpHeaders }>((resolve, reject) => {
+          const req = http.request({ host: u.hostname, port: u.port, path: p, method, headers }, (res) => {
+            res.resume();
+            res.on('end', () => resolve({ status: res.statusCode!, headers: res.headers }));
+          });
+          req.on('error', reject);
+          req.end(body);
+        });
+      const body = JSON.stringify({ username: 'admin', password: 'auto-cookie-password' });
+      // http:// page on the LAN → plain cookie that the browser will keep and send back
+      const lan = await call('POST', '/api/auth/login', { host: '192.168.0.10:8081', origin: 'http://192.168.0.10:8081', 'content-type': 'application/json' }, body);
+      expect(lan.status).toBe(200);
+      const lanCookie = String(lan.headers['set-cookie']);
+      expect(lanCookie).toMatch(/^mgw_session=/);
+      expect(lanCookie).not.toMatch(/Secure/);
+      const me = await call('GET', '/api/auth/me', { host: '192.168.0.10:8081', cookie: lanCookie.split(';')[0]! });
+      expect(me.status).toBe(200);
+      // https page (e.g. behind Tailscale Serve) → __Host- Secure cookie
+      const tls = await call('POST', '/api/auth/login', { host: 'gw.example.ts.net:8443', origin: 'https://gw.example.ts.net:8443', 'content-type': 'application/json' }, body);
+      expect(tls.status).toBe(200);
+      expect(String(tls.headers['set-cookie'])).toMatch(/^__Host-mgw_session=.*Secure/);
+    } finally {
+      await g.rt.close();
+    }
+  });
+
   it('sets security headers', async () => {
     const r = await new Session().req('GET', '/api/health');
     expect(r.headers.get('content-security-policy')).toContain("default-src 'self'");

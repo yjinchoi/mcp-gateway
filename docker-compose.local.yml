@@ -8,7 +8,6 @@ services:
     environment:
       PORT: "8080"
       ADMIN_PORT: "8081"
-      COOKIE_SECURE: "false"     # local HTTP only — never in production
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
       PUBLIC_URL: http://localhost:8080
     ports:

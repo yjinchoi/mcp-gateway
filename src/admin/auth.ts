@@ -16,10 +16,27 @@ declare module 'fastify' {
 export const PASSWORD_MIN = 12;
 export const passwordSchema = z.string().min(PASSWORD_MIN, `Password must be at least ${PASSWORD_MIN} characters`).max(256);
 
-export function cookieName(cfg: Config): string {
-  // __Host- prefix pins the cookie to this exact origin (requires Secure, Path=/ and no Domain).
-  return cfg.cookieSecure ? '__Host-mgw_session' : 'mgw_session';
+const SECURE_COOKIE = '__Host-mgw_session'; // __Host- pins the cookie to this exact origin (requires Secure, Path=/, no Domain)
+const PLAIN_COOKIE = 'mgw_session';
+
+/** Whether the admin page making this request is served over HTTPS. */
+function requestIsHttps(req: FastifyRequest): boolean {
+  const origin = req.headers.origin;
+  if (origin) {
+    try {
+      return new URL(origin).protocol === 'https:';
+    } catch {
+      /* fall through */
+    }
+  }
+  return req.protocol === 'https';
 }
+
+/** Decides the cookie flavour for a login: explicit COOKIE_SECURE wins, otherwise follow the page's scheme. */
+export function useSecureCookie(cfg: Config, req: FastifyRequest): boolean {
+  return cfg.cookieSecure === 'auto' ? requestIsHttps(req) : cfg.cookieSecure;
+}
+
 
 export class AdminAuth {
   private readonly ipFailures = new FailureLimiter(30, 15 * 60_000);
@@ -52,9 +69,10 @@ export class AdminAuth {
         'INSERT INTO admin_sessions (id_hash, user_id, csrf_token, created_at, expires_at, last_seen_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       )
       .run(hashToken(sid), user.id, csrf, now, now + ttl, now, req.ip, (req.headers['user-agent'] ?? '').slice(0, 300));
-    reply.setCookie(cookieName(this.cfg), sid, {
+    const secure = useSecureCookie(this.cfg, req);
+    reply.setCookie(secure ? SECURE_COOKIE : PLAIN_COOKIE, sid, {
       httpOnly: true,
-      secure: this.cfg.cookieSecure,
+      secure,
       sameSite: 'strict',
       path: '/',
       maxAge: Math.floor(ttl / 1000),
@@ -64,7 +82,11 @@ export class AdminAuth {
 
   /** Resolves the session cookie. Sliding expiry is capped by the absolute TTL set at login. */
   resolve(req: FastifyRequest): void {
-    const sid = req.cookies[cookieName(this.cfg)];
+    // In 'auto' mode a browser may hold either flavour; only the configured one counts otherwise.
+    const sid =
+      this.cfg.cookieSecure === 'auto'
+        ? (req.cookies[SECURE_COOKIE] ?? req.cookies[PLAIN_COOKIE])
+        : req.cookies[this.cfg.cookieSecure ? SECURE_COOKIE : PLAIN_COOKIE];
     if (!sid) return;
     const idHash = hashToken(sid);
     const row = this.store.db.prepare('SELECT * FROM admin_sessions WHERE id_hash = ?').get(idHash) as
@@ -97,7 +119,7 @@ export class AdminAuth {
       const { username, password } = parsed.data;
       // A Secure cookie set for a page served over plain HTTP is silently dropped by the browser,
       // which looks like "login works but nothing else does". Detect it from the page's Origin.
-      if (this.cfg.cookieSecure && insecureOrigin(req.headers.origin)) {
+      if (this.cfg.cookieSecure === true && insecureOrigin(req.headers.origin)) {
         return reply.code(400).send({
           error: 'insecure_transport',
           message:
@@ -125,7 +147,8 @@ export class AdminAuth {
 
     app.post('/api/auth/logout', async (req, reply) => {
       if (req.adminSession) this.store.db.prepare('DELETE FROM admin_sessions WHERE id_hash = ?').run(req.adminSession.idHash);
-      reply.clearCookie(cookieName(this.cfg), { path: '/' });
+      reply.clearCookie(SECURE_COOKIE, { path: '/', secure: true });
+      reply.clearCookie(PLAIN_COOKIE, { path: '/' });
       return { ok: true };
     });
 

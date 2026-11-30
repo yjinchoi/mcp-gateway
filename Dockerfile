@@ -37,7 +37,19 @@ COPY --chown=root:root --chmod=0755 docker/entrypoint.sh /usr/local/bin/mcp-gate
 # The entrypoint starts as root only to make /data writable (NAS host folders), then drops
 # to PUID:PGID (default 1000:1000 = "node") with setpriv. The gateway never runs as root.
 # Running with --user <uid>:<gid> skips that step entirely.
-ENV PUID=1000 PGID=1000
+#
+# Defaults below show up pre-filled in container UIs (e.g. Synology Container Manager).
+# Only PUBLIC_URL normally needs a value: the external https:// address of this gateway.
+#   ADMIN_PORT=8081     admin UI/API on its own port (do not expose it to the internet)
+#   TRUST_PROXY=true    trust one reverse-proxy hop (Tailscale Serve, Caddy, DSM, nginx)
+#   COOKIE_SECURE=auto  Secure admin cookie on https, plain cookie on http://LAN
+#   PUID/PGID empty     run as the owner of /data (or 1000:1000 when /data is owned by root)
+ENV PUBLIC_URL="" \
+    ADMIN_PORT=8081 \
+    TRUST_PROXY=true \
+    COOKIE_SECURE=auto \
+    PUID="" \
+    PGID=""
 VOLUME ["/data"]
 EXPOSE 8080 8081
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["node", "dist/cli/healthcheck.js"]

@@ -17,7 +17,7 @@ async function main() {
         `==================================================================\n\n`,
     );
   }
-  if (!cfg.cookieSecure) rt.publicApp.log.warn('COOKIE_SECURE=false: admin cookies are sent over plain HTTP. Use only for local development.');
+  if (cfg.cookieSecure === false) rt.publicApp.log.warn('COOKIE_SECURE=false: admin cookies are sent over plain HTTP. Use only for local development.');
 
   await rt.publicApp.listen({ host: cfg.host, port: cfg.port });
   if (rt.adminApp) await rt.adminApp.listen({ host: cfg.adminHost, port: cfg.adminPort! });

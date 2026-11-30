@@ -1,6 +1,6 @@
 {
   "name": "mcp-gateway",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "private": true,
   "description": "MCP Gateway: exposes MCP servers running inside iPhone apps to AI agents via an outbound WebSocket tunnel",
   "type": "module",

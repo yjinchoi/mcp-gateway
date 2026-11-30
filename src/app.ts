@@ -50,7 +50,7 @@ function securityHeaders(app: FastifyInstance, cfg: Config): void {
     reply.header('cross-origin-resource-policy', 'same-origin');
     reply.header('permissions-policy', 'camera=(), microphone=(), geolocation=(), payment=()');
     if (!reply.hasHeader('content-security-policy')) reply.header('content-security-policy', CSP);
-    if (cfg.cookieSecure) reply.header('strict-transport-security', 'max-age=31536000; includeSubDomains');
+    if (cfg.cookieSecure === true) reply.header('strict-transport-security', 'max-age=31536000; includeSubDomains');
     if (req.url.startsWith('/api/') || req.url.startsWith('/mcp/') || req.url.startsWith('/files/')) reply.header('cache-control', 'no-store');
     return payload;
   });

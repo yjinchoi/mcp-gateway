@@ -13,8 +13,11 @@ export interface Config {
   trustProxy: boolean;
   /** Origins allowed to call the MCP endpoint from a browser. Requests with any other Origin header are rejected. */
   mcpAllowedOrigins: string[];
-  /** Secure flag on the admin cookie. Defaults to true unless explicitly disabled for local HTTP development. */
-  cookieSecure: boolean;
+  /**
+   * Secure flag on the admin cookie. 'auto' (default) uses a Secure, __Host- prefixed cookie when the
+   * admin page is served over HTTPS and a plain cookie on http:// (e.g. a NAS on the LAN).
+   */
+  cookieSecure: boolean | 'auto';
   adminSessionTtlHours: number;
   initialAdminUsername: string;
   initialAdminPassword: string | null;
@@ -74,7 +77,11 @@ export function loadConfig(): Config {
     publicUrl,
     trustProxy: bool('TRUST_PROXY', false),
     mcpAllowedOrigins: list('MCP_ALLOWED_ORIGINS'),
-    cookieSecure: bool('COOKIE_SECURE', true),
+    cookieSecure: (() => {
+      const v = (process.env.COOKIE_SECURE ?? '').trim().toLowerCase();
+      if (v === '' || v === 'auto') return 'auto' as const;
+      return ['1', 'true', 'yes', 'on'].includes(v);
+    })(),
     adminSessionTtlHours: int('ADMIN_SESSION_TTL_HOURS', 12, 1),
     initialAdminUsername: process.env.ADMIN_USERNAME || 'admin',
     initialAdminPassword: process.env.ADMIN_PASSWORD || null,
