@@ -1,0 +1,84 @@
+import path from 'node:path';
+
+/** Runtime configuration, read once from environment variables. */
+export interface Config {
+  host: string;
+  port: number;
+  /** When set (and different from `port`), the admin UI/API is served only on this port. */
+  adminPort: number | null;
+  adminHost: string;
+  dataDir: string;
+  /** Public base URL (e.g. https://gw.example.com) used to render connection URLs in the UI. */
+  publicUrl: string | null;
+  trustProxy: boolean;
+  /** Origins allowed to call the MCP endpoint from a browser. Requests with any other Origin header are rejected. */
+  mcpAllowedOrigins: string[];
+  /** Secure flag on the admin cookie. Defaults to true unless explicitly disabled for local HTTP development. */
+  cookieSecure: boolean;
+  adminSessionTtlHours: number;
+  initialAdminUsername: string;
+  initialAdminPassword: string | null;
+  logRetentionDays: number;
+  logMaxRows: number;
+  defaultRequestTimeoutMs: number;
+  defaultWaitForDeviceMs: number;
+  sessionIdleTimeoutMs: number;
+  mcpBodyLimitBytes: number;
+  tunnelMaxPayloadBytes: number;
+  defaultRateLimitPerMin: number;
+  redactKeys: string[];
+  logLevel: string;
+  webDir: string;
+}
+
+function int(name: string, def: number, min = 0): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return def;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < min) throw new Error(`Invalid value for ${name}: ${raw}`);
+  return Math.floor(n);
+}
+
+function bool(name: string, def: boolean): boolean {
+  const raw = process.env[name];
+  if (raw === undefined || raw === '') return def;
+  return ['1', 'true', 'yes', 'on'].includes(raw.toLowerCase());
+}
+
+function list(name: string): string[] {
+  return (process.env[name] ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+export function loadConfig(): Config {
+  const port = int('PORT', 8080, 1);
+  const adminPortRaw = int('ADMIN_PORT', 0);
+  const publicUrl = process.env.PUBLIC_URL?.replace(/\/+$/, '') || null;
+  return {
+    host: process.env.HOST || '0.0.0.0',
+    port,
+    adminPort: adminPortRaw && adminPortRaw !== port ? adminPortRaw : null,
+    adminHost: process.env.ADMIN_HOST || process.env.HOST || '0.0.0.0',
+    dataDir: path.resolve(process.env.DATA_DIR || './data'),
+    publicUrl,
+    trustProxy: bool('TRUST_PROXY', false),
+    mcpAllowedOrigins: list('MCP_ALLOWED_ORIGINS'),
+    cookieSecure: bool('COOKIE_SECURE', true),
+    adminSessionTtlHours: int('ADMIN_SESSION_TTL_HOURS', 12, 1),
+    initialAdminUsername: process.env.ADMIN_USERNAME || 'admin',
+    initialAdminPassword: process.env.ADMIN_PASSWORD || null,
+    logRetentionDays: int('LOG_RETENTION_DAYS', 14, 1),
+    logMaxRows: int('LOG_MAX_ROWS', 500_000, 1000),
+    defaultRequestTimeoutMs: int('REQUEST_TIMEOUT_MS', 60_000, 1000),
+    defaultWaitForDeviceMs: int('WAIT_FOR_DEVICE_MS', 10_000, 0),
+    sessionIdleTimeoutMs: int('SESSION_IDLE_TIMEOUT_MS', 60 * 60_000, 60_000),
+    mcpBodyLimitBytes: int('MCP_BODY_LIMIT_BYTES', 4 * 1024 * 1024, 1024),
+    tunnelMaxPayloadBytes: int('TUNNEL_MAX_PAYLOAD_BYTES', 16 * 1024 * 1024, 1024),
+    defaultRateLimitPerMin: int('DEFAULT_RATE_LIMIT_PER_MIN', 600, 0),
+    redactKeys: list('LOG_REDACT_KEYS'),
+    logLevel: process.env.LOG_LEVEL || 'info',
+    webDir: path.resolve(process.env.WEB_DIR || './web/dist'),
+  };
+}

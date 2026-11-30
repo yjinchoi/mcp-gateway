@@ -1,0 +1,24 @@
+# Local trial without TLS: docker compose -f docker-compose.local.yml up --build
+# Admin UI: http://localhost:8081  MCP/tunnel: http://localhost:8080
+services:
+  gateway:
+    build: .
+    image: mcp-gateway:latest
+    init: true
+    environment:
+      PORT: "8080"
+      ADMIN_PORT: "8081"
+      COOKIE_SECURE: "false"     # local HTTP only — never in production
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-}
+      PUBLIC_URL: http://localhost:8080
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+    volumes:
+      - gateway-data-local:/data
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+volumes:
+  gateway-data-local:

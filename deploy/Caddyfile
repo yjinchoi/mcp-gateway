@@ -1,0 +1,32 @@
+{$GATEWAY_DOMAIN} {
+	encode zstd gzip
+
+	# Only the public surface is proxied: MCP endpoint for agents, tunnel for apps, health check.
+	@public path /mcp/* /tunnel /healthz
+	handle @public {
+		reverse_proxy gateway:8080 {
+			# SSE / long-lived streams must not be buffered.
+			flush_interval -1
+			transport http {
+				read_timeout 0
+				write_timeout 0
+			}
+		}
+	}
+
+	handle {
+		respond 404
+	}
+
+	header {
+		-Server
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+	}
+}
+
+# Optional: expose the admin UI on its own hostname, restricted to trusted networks.
+# {$ADMIN_DOMAIN} {
+# 	@blocked not remote_ip 203.0.113.0/24 10.0.0.0/8
+# 	respond @blocked 403
+# 	reverse_proxy gateway:8081
+# }

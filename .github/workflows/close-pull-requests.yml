@@ -1,0 +1,18 @@
+# External code contributions are not accepted (see CONTRIBUTING.md). Close PRs from anyone but the owner.
+name: Close external pull requests
+on:
+  pull_request_target:
+    types: [opened, reopened]
+permissions:
+  pull-requests: write
+jobs:
+  close:
+    if: github.event.pull_request.user.login != github.repository_owner
+    runs-on: ubuntu-latest
+    steps:
+      # No checkout: PR code is never executed.
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.pull_request.html_url }}
+        run: |
+          gh pr close "$PR" --comment "Thanks for your interest! This repository does not accept external code contributions (see CONTRIBUTING.md). Feel free to fork it for your own deployment. / 이 저장소는 외부 코드 기여를 받지 않습니다. 필요한 수정은 포크해서 사용해 주세요."

@@ -1,0 +1,154 @@
+import WebSocket from 'ws';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
+import type { AddressInfo } from 'node:net';
+import { loadConfig, type Config } from '../src/config.js';
+import { openMemoryDatabase } from '../src/db.js';
+import { createRuntime, type Runtime } from '../src/app.js';
+
+export async function startGateway(overrides: Partial<Config> = {}): Promise<{ rt: Runtime; base: string; wsBase: string }> {
+  const cfg: Config = {
+    ...loadConfig(),
+    port: 0,
+    host: '127.0.0.1',
+    adminPort: null,
+    cookieSecure: false,
+    logLevel: 'warn',
+    defaultWaitForDeviceMs: 0,
+    webDir: '/nonexistent',
+    ...overrides,
+  };
+  const rt = await createRuntime(cfg, openMemoryDatabase());
+  await rt.publicApp.listen({ host: '127.0.0.1', port: 0 });
+  const port = (rt.publicApp.server.address() as AddressInfo).port;
+  return { rt, base: `http://127.0.0.1:${port}`, wsBase: `ws://127.0.0.1:${port}` };
+}
+
+type Json = Record<string, any>;
+
+/**
+ * A minimal fake "iPhone app": an MCP server living behind the tunnel.
+ * Tools: echo, slow (never answers), progress (sends 2 progress notifications), ask (sampling round-trip), fail.
+ */
+export class FakeApp {
+  ws!: WebSocket;
+  frames: Json[] = [];
+  sessions = new Set<string>();
+  initializeCount = 0;
+  private waiting = new Map<string, (m: Json) => void>();
+  private seq = 0;
+
+  constructor(
+    private readonly wsBase: string,
+    private readonly token: string,
+  ) {}
+
+  connect(): Promise<Json> {
+    return new Promise((resolve, reject) => {
+      this.ws = new WebSocket(`${this.wsBase}/tunnel`, 'mcp-gateway.v1', { headers: { authorization: `Bearer ${this.token}` } });
+      this.ws.on('unexpected-response', (_req, res) => reject(new Error(`HTTP ${res.statusCode}`)));
+      this.ws.on('error', reject);
+      this.ws.on('message', (data) => {
+        const f = JSON.parse(data.toString()) as Json;
+        this.frames.push(f);
+        if (f.type === 'welcome') {
+          this.send({ type: 'hello', app: { name: 'FakeApp', version: '1.0' }, device: { model: 'iPhone', system: 'iOS 27' } });
+          resolve(f);
+        } else this.onFrame(f);
+      });
+    });
+  }
+
+  send(f: Json) {
+    this.ws.send(JSON.stringify(f));
+  }
+
+  close(): Promise<void> {
+    return new Promise((r) => {
+      if (this.ws.readyState === WebSocket.CLOSED) return r();
+      this.ws.once('close', () => r());
+      this.ws.terminate();
+    });
+  }
+
+  private reply(session: string, id: unknown, result: Json) {
+    this.send({ type: 'message', session, message: { jsonrpc: '2.0', id, result } });
+  }
+
+  private onFrame(f: Json) {
+    if (f.type === 'open') this.sessions.add(f.session);
+    if (f.type === 'close') this.sessions.delete(f.session);
+    if (f.type !== 'message') return;
+    const m = f.message as Json;
+    const s = f.session as string;
+    if (m.id !== undefined && ('result' in m || 'error' in m)) {
+      this.waiting.get(String(m.id))?.(m);
+      return;
+    }
+    if (m.id === undefined) return; // notification
+    switch (m.method) {
+      case 'initialize':
+        this.initializeCount++;
+        return this.reply(s, m.id, {
+          protocolVersion: m.params.protocolVersion,
+          capabilities: { tools: {} },
+          serverInfo: { name: 'fake-app', version: '1.0.0' },
+        });
+      case 'ping':
+        return this.reply(s, m.id, {});
+      case 'tools/list':
+        return this.reply(s, m.id, {
+          tools: ['echo', 'slow', 'progress', 'ask', 'fail'].map((name) => ({ name, inputSchema: { type: 'object' } })),
+        });
+      case 'tools/call': {
+        const name = m.params.name;
+        if (name === 'echo') return this.reply(s, m.id, { content: [{ type: 'text', text: JSON.stringify(m.params.arguments) }] });
+        if (name === 'slow') return;
+        if (name === 'fail') return this.reply(s, m.id, { content: [{ type: 'text', text: 'nope' }], isError: true });
+        if (name === 'progress') {
+          const token = m.params._meta?.progressToken;
+          for (const p of [1, 2]) this.send({ type: 'message', session: s, message: { jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: token, progress: p, total: 2 } } });
+          return this.reply(s, m.id, { content: [{ type: 'text', text: 'done' }] });
+        }
+        if (name === 'ask') {
+          const rid = `app-${++this.seq}`;
+          this.waiting.set(rid, (res) => {
+            this.waiting.delete(rid);
+            this.reply(s, m.id, { content: [{ type: 'text', text: `agent said: ${res.result?.content?.text}` }] });
+          });
+          this.send({
+            type: 'message',
+            session: s,
+            relatedRequestId: m.id,
+            message: { jsonrpc: '2.0', id: rid, method: 'sampling/createMessage', params: { messages: [{ role: 'user', content: { type: 'text', text: 'hi' } }], maxTokens: 10 } },
+          });
+          return;
+        }
+        return this.send({ type: 'message', session: s, message: { jsonrpc: '2.0', id: m.id, error: { code: -32602, message: 'unknown tool' } } });
+      }
+      default:
+        return this.send({ type: 'message', session: s, message: { jsonrpc: '2.0', id: m.id, error: { code: -32601, message: 'Method not found' } } });
+    }
+  }
+}
+
+export async function connectAgent(base: string, slug: string, key: string, capabilities: Json = {}) {
+  const client = new Client({ name: 'test-agent', version: '1.0.0' }, { capabilities });
+  const transport = new StreamableHTTPClientTransport(new URL(`${base}/mcp/${slug}`), {
+    requestInit: { headers: { authorization: `Bearer ${key}` } },
+  });
+  await client.connect(transport);
+  return { client, transport };
+}
+
+export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+export async function waitFor<T>(fn: () => T | undefined | null | false, ms = 3000): Promise<T> {
+  const end = Date.now() + ms;
+  for (;;) {
+    const v = fn();
+    if (v) return v;
+    if (Date.now() > end) throw new Error('waitFor timed out');
+    await sleep(20);
+  }
+}

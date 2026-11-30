@@ -1,0 +1,122 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { startGateway } from './helpers.js';
+import type { Runtime } from '../src/app.js';
+
+let rt: Runtime;
+let base: string;
+let initialPassword: string;
+
+beforeAll(async () => {
+  ({ rt, base } = await startGateway());
+  initialPassword = (await rt.auth.bootstrap())!;
+});
+afterAll(async () => {
+  await rt.close();
+});
+
+class Session {
+  cookie = '';
+  csrf = '';
+  async req(method: string, path: string, body?: unknown, extra: Record<string, string> = {}) {
+    const headers: Record<string, string> = { ...extra };
+    if (this.cookie) headers.cookie = this.cookie;
+    if (this.csrf) headers['x-csrf-token'] = this.csrf;
+    if (body !== undefined) headers['content-type'] = 'application/json';
+    const r = await fetch(`${base}${path}`, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    const sc = r.headers.get('set-cookie');
+    if (sc) this.cookie = sc.split(';')[0]!;
+    const text = await r.text();
+    let json: any = null;
+    try {
+      json = JSON.parse(text);
+    } catch {
+      /* not json */
+    }
+    return { status: r.status, json, headers: r.headers };
+  }
+  async login(username: string, password: string) {
+    const r = await this.req('POST', '/api/auth/login', { username, password });
+    if (r.status === 200) this.csrf = r.json.csrfToken;
+    return r;
+  }
+}
+
+describe('admin API', () => {
+  it('requires authentication', async () => {
+    const s = new Session();
+    expect((await s.req('GET', '/api/servers')).status).toBe(401);
+  });
+
+  it('forces a password change after bootstrap and enforces CSRF', async () => {
+    const s = new Session();
+    expect((await s.login('admin', 'wrong-password')).status).toBe(401);
+    const r = await s.login('admin', initialPassword);
+    expect(r.status).toBe(200);
+    expect(r.json.user.mustChangePassword).toBe(true);
+    expect(s.cookie).toMatch(/^mgw_session=/);
+    expect((await s.req('GET', '/api/servers')).json.error).toBe('password_change_required');
+
+    // CSRF token required for unsafe methods
+    const csrf = s.csrf;
+    s.csrf = '';
+    expect((await s.req('POST', '/api/auth/password', { currentPassword: initialPassword, newPassword: 'a-much-longer-password' })).status).toBe(403);
+    s.csrf = csrf;
+    // Cross-origin request blocked even with a valid token
+    expect(
+      (await s.req('POST', '/api/auth/password', { currentPassword: initialPassword, newPassword: 'a-much-longer-password' }, { origin: 'https://evil.example' }))
+        .status,
+    ).toBe(403);
+    expect((await s.req('POST', '/api/auth/password', { currentPassword: initialPassword, newPassword: 'short' })).status).toBe(400);
+    expect((await s.req('POST', '/api/auth/password', { currentPassword: initialPassword, newPassword: 'a-much-longer-password' })).status).toBe(200);
+    expect((await s.req('GET', '/api/servers')).status).toBe(200);
+  });
+
+  it('manages servers, tokens and keys; secrets are shown once and never listed', async () => {
+    const s = new Session();
+    expect((await s.login('admin', 'a-much-longer-password')).status).toBe(200);
+    expect((await s.req('POST', '/api/servers', { slug: 'Bad Slug', name: 'x' })).status).toBe(400);
+    const created = await s.req('POST', '/api/servers', { slug: 'photos', name: 'Photos' });
+    expect(created.status).toBe(201);
+    expect((await s.req('POST', '/api/servers', { slug: 'photos', name: 'dup' })).status).toBe(409);
+    const id = created.json.id;
+
+    const tok = await s.req('POST', `/api/servers/${id}/tokens`, { label: 'My iPhone' });
+    expect(tok.json.token).toMatch(/^mgw_app_/);
+    const detail = await s.req('GET', `/api/servers/${id}`);
+    expect(JSON.stringify(detail.json)).not.toContain(tok.json.token);
+    expect(detail.json.tokens[0].prefix).toBe(tok.json.token.slice(0, 14));
+
+    const key = await s.req('POST', '/api/keys', { label: 'Claude', serverIds: [id] });
+    expect(key.json.token).toMatch(/^mgw_key_/);
+    const keys = await s.req('GET', '/api/keys');
+    expect(JSON.stringify(keys.json)).not.toContain(key.json.token);
+    expect(keys.json[0].serverIds).toEqual([id]);
+    expect((await s.req('POST', `/api/keys/${key.json.id}/revoke`, {})).status).toBe(200);
+    expect(rt.store.authenticateApiKey(key.json.token)).toBeNull();
+
+    // Audit trail
+    const ev = await s.req('GET', '/api/events?type=audit');
+    expect(ev.json.items.map((e: any) => e.type)).toEqual(
+      expect.arrayContaining(['audit.server.created', 'audit.app_token.created', 'audit.api_key.created', 'audit.api_key.revoked']),
+    );
+    expect((await s.req('GET', '/api/metrics?range=24h')).status).toBe(200);
+    expect((await s.req('GET', '/api/traffic?limit=10')).status).toBe(200);
+
+    expect((await s.req('DELETE', `/api/servers/${id}`)).status).toBe(200);
+    expect(rt.store.getServer(id)).toBeNull();
+  });
+
+  it('locks out after repeated failed logins', async () => {
+    const s = new Session();
+    let last = 0;
+    for (let i = 0; i < 11; i++) last = (await s.login('admin', `bad-${i}`)).status;
+    expect(last).toBe(429);
+  });
+
+  it('sets security headers', async () => {
+    const r = await new Session().req('GET', '/api/health');
+    expect(r.headers.get('content-security-policy')).toContain("default-src 'self'");
+    expect(r.headers.get('x-frame-options')).toBe('DENY');
+    expect(r.headers.get('cache-control')).toBe('no-store');
+  });
+});

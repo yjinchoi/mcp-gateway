@@ -1,0 +1,186 @@
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { z } from 'zod';
+import type { Config } from '../config.js';
+import type { Store, UserRow } from '../store.js';
+import type { Gateway } from '../gateway/gateway.js';
+import { getDummyPasswordHash, hashPassword, hashToken, randomId, safeEqual, verifyPassword } from '../lib/crypto.js';
+import { FailureLimiter } from '../lib/http.js';
+
+declare module 'fastify' {
+  interface FastifyRequest {
+    user?: UserRow;
+    adminSession?: { idHash: string; csrfToken: string };
+  }
+}
+
+export const PASSWORD_MIN = 12;
+export const passwordSchema = z.string().min(PASSWORD_MIN, `Password must be at least ${PASSWORD_MIN} characters`).max(256);
+
+export function cookieName(cfg: Config): string {
+  // __Host- prefix pins the cookie to this exact origin (requires Secure, Path=/ and no Domain).
+  return cfg.cookieSecure ? '__Host-mgw_session' : 'mgw_session';
+}
+
+export class AdminAuth {
+  private readonly ipFailures = new FailureLimiter(30, 15 * 60_000);
+  private readonly userFailures = new FailureLimiter(10, 15 * 60_000);
+
+  constructor(
+    private readonly cfg: Config,
+    private readonly store: Store,
+    private readonly gw: Gateway,
+  ) {}
+
+  /** Creates the first admin account on an empty database. Returns the generated password if one was generated. */
+  async bootstrap(): Promise<string | null> {
+    if (this.store.countUsers() > 0) return null;
+    const generated = this.cfg.initialAdminPassword ? null : randomId(15);
+    const password = this.cfg.initialAdminPassword ?? generated!;
+    // A generated password must be changed on first login; a password supplied via env is the operator's choice.
+    this.store.createUser(this.cfg.initialAdminUsername, await hashPassword(password), generated !== null);
+    this.gw.logEvent('info', 'audit.user.bootstrap', null, `Initial admin user "${this.cfg.initialAdminUsername}" created`);
+    return generated;
+  }
+
+  private createSession(req: FastifyRequest, reply: FastifyReply, user: UserRow): string {
+    const sid = randomId(32);
+    const csrf = randomId(24);
+    const now = Date.now();
+    const ttl = this.cfg.adminSessionTtlHours * 3_600_000;
+    this.store.db
+      .prepare(
+        'INSERT INTO admin_sessions (id_hash, user_id, csrf_token, created_at, expires_at, last_seen_at, ip, user_agent) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      )
+      .run(hashToken(sid), user.id, csrf, now, now + ttl, now, req.ip, (req.headers['user-agent'] ?? '').slice(0, 300));
+    reply.setCookie(cookieName(this.cfg), sid, {
+      httpOnly: true,
+      secure: this.cfg.cookieSecure,
+      sameSite: 'strict',
+      path: '/',
+      maxAge: Math.floor(ttl / 1000),
+    });
+    return csrf;
+  }
+
+  /** Resolves the session cookie. Sliding expiry is capped by the absolute TTL set at login. */
+  resolve(req: FastifyRequest): void {
+    const sid = req.cookies[cookieName(this.cfg)];
+    if (!sid) return;
+    const idHash = hashToken(sid);
+    const row = this.store.db.prepare('SELECT * FROM admin_sessions WHERE id_hash = ?').get(idHash) as
+      | { user_id: string; csrf_token: string; expires_at: number; last_seen_at: number }
+      | undefined;
+    if (!row) return;
+    const now = Date.now();
+    const idleLimit = 2 * 3_600_000; // 2h idle timeout
+    if (row.expires_at <= now || now - row.last_seen_at > idleLimit) {
+      this.store.db.prepare('DELETE FROM admin_sessions WHERE id_hash = ?').run(idHash);
+      return;
+    }
+    const user = this.store.getUser(row.user_id);
+    if (!user) return;
+    if (now - row.last_seen_at > 60_000) this.store.db.prepare('UPDATE admin_sessions SET last_seen_at = ? WHERE id_hash = ?').run(now, idHash);
+    req.user = user;
+    req.adminSession = { idHash, csrfToken: row.csrf_token };
+  }
+
+  pruneSessions(): void {
+    this.store.db.prepare('DELETE FROM admin_sessions WHERE expires_at <= ?').run(Date.now());
+  }
+
+  register(app: FastifyInstance): void {
+    const loginBody = z.object({ username: z.string().min(1).max(100), password: z.string().min(1).max(256) });
+
+    app.post('/api/auth/login', async (req, reply) => {
+      const parsed = loginBody.safeParse(req.body);
+      if (!parsed.success) return reply.code(400).send({ error: 'invalid_request' });
+      const { username, password } = parsed.data;
+      const ukey = username.toLowerCase();
+      if (this.ipFailures.blocked(req.ip) || this.userFailures.blocked(ukey)) {
+        return reply.code(429).header('Retry-After', '900').send({ error: 'too_many_attempts', message: 'Too many failed attempts. Try again later.' });
+      }
+      const user = this.store.getUserByName(username);
+      const ok = await verifyPassword(password, user?.passwordHash ?? (await getDummyPasswordHash()));
+      if (!user || !ok) {
+        this.ipFailures.fail(req.ip);
+        this.userFailures.fail(ukey);
+        this.gw.logEvent('warn', 'auth.admin_failed', null, `Admin login failed for "${username.slice(0, 100)}" from ${req.ip}`);
+        return reply.code(401).send({ error: 'invalid_credentials', message: 'Invalid username or password' });
+      }
+      this.userFailures.reset(ukey);
+      this.store.touchUserLogin(user.id);
+      const csrf = this.createSession(req, reply, user);
+      this.gw.logEvent('info', 'auth.admin_login', null, `Admin "${user.username}" logged in from ${req.ip}`, undefined, user.username);
+      return { user: publicUser(user), csrfToken: csrf };
+    });
+
+    app.post('/api/auth/logout', async (req, reply) => {
+      if (req.adminSession) this.store.db.prepare('DELETE FROM admin_sessions WHERE id_hash = ?').run(req.adminSession.idHash);
+      reply.clearCookie(cookieName(this.cfg), { path: '/' });
+      return { ok: true };
+    });
+
+    app.get('/api/auth/me', async (req, reply) => {
+      if (!req.user) return reply.code(401).send({ error: 'unauthenticated' });
+      return { user: publicUser(req.user), csrfToken: req.adminSession!.csrfToken };
+    });
+
+    const pwBody = z.object({ currentPassword: z.string().min(1).max(256), newPassword: passwordSchema });
+    app.post('/api/auth/password', async (req, reply) => {
+      const user = req.user!;
+      const parsed = pwBody.safeParse(req.body);
+      if (!parsed.success) return reply.code(400).send({ error: 'invalid_request', message: parsed.error.issues[0]?.message });
+      if (!(await verifyPassword(parsed.data.currentPassword, user.passwordHash))) {
+        return reply.code(400).send({ error: 'invalid_credentials', message: 'Current password is incorrect' });
+      }
+      if (parsed.data.currentPassword === parsed.data.newPassword) {
+        return reply.code(400).send({ error: 'invalid_request', message: 'New password must differ from the current one' });
+      }
+      this.store.setUserPassword(user.id, await hashPassword(parsed.data.newPassword), false);
+      // Invalidate every other session of this user.
+      this.store.db.prepare('DELETE FROM admin_sessions WHERE user_id = ? AND id_hash != ?').run(user.id, req.adminSession!.idHash);
+      this.gw.logEvent('info', 'audit.user.password_changed', null, `Admin "${user.username}" changed password`, undefined, user.username);
+      return { ok: true };
+    });
+  }
+
+  /** preHandler guarding /api/*: authentication, forced password change, CSRF and same-origin checks. */
+  guard = async (req: FastifyRequest, reply: FastifyReply) => {
+    const path = req.url.split('?')[0]!;
+    if (!path.startsWith('/api/')) return;
+    const unsafe = !['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+
+    if (unsafe) {
+      const origin = req.headers.origin;
+      if (origin) {
+        let host: string | null = null;
+        try {
+          host = new URL(origin).host;
+        } catch {
+          /* invalid */
+        }
+        const expected = req.headers['x-forwarded-host'] && this.cfg.trustProxy ? String(req.headers['x-forwarded-host']) : req.headers.host;
+        if (host !== expected) return reply.code(403).send({ error: 'bad_origin' });
+      }
+    }
+
+    if (path === '/api/auth/login' || path === '/api/health') return;
+    this.resolve(req);
+    if (!req.user) return reply.code(401).send({ error: 'unauthenticated' });
+
+    if (unsafe) {
+      const token = req.headers['x-csrf-token'];
+      if (typeof token !== 'string' || !safeEqual(token, req.adminSession!.csrfToken)) {
+        return reply.code(403).send({ error: 'csrf' });
+      }
+    }
+    const allowedWhileMustChange = ['/api/auth/me', '/api/auth/password', '/api/auth/logout'];
+    if (req.user.mustChangePassword && !allowedWhileMustChange.includes(path)) {
+      return reply.code(403).send({ error: 'password_change_required' });
+    }
+  };
+}
+
+export function publicUser(u: UserRow) {
+  return { id: u.id, username: u.username, mustChangePassword: u.mustChangePassword, createdAt: u.createdAt, lastLoginAt: u.lastLoginAt };
+}

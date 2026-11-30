@@ -1,0 +1,154 @@
+# MCP Gateway
+
+아이폰 앱 안에서 돌아가는 MCP 서버를 외부 AI Agent가 쓸 수 있게 해 주는 중계 서버입니다.
+
+iOS 앱은 보안 정책 때문에 다른 앱이나 외부 AI Agent가 들어오는 연결을 받을 수 없습니다. 그래서 방향을 바꿉니다.
+앱이 Gateway로 **나가는** 연결(WebSocket 터널)을 열고, Agent는 Gateway를 보통의 MCP 서버(Streamable HTTP)로 보고 접속합니다.
+Gateway는 Agent의 요청을 터널로 앱에 넘기고 앱의 응답을 Agent에 돌려줍니다.
+
+```
+ AI Agent ──HTTPS (MCP Streamable HTTP, Bearer 키)──▶ ┌──────────────┐ ◀──WSS 터널 (앱 토큰)── iPhone 앱
+ (Claude 등)   POST/GET/DELETE /mcp/{slug}           │  MCP Gateway  │      /tunnel              (MCPGatewayKit)
+                                                      │  로그·모니터링 │
+ 관리자 ──────────── Web UI (별도 포트) ────────────▶ └──────────────┘
+```
+
+## 주요 기능
+
+- **여러 MCP 서버** — 앱(또는 앱의 기능)마다 서버를 등록하고 각각 `/mcp/{slug}` 로 노출합니다.
+- **투명한 MCP 중계** — 요청, 응답, 알림을 모두 양방향으로 그대로 전달합니다. progress 알림, 취소, 앱→Agent 요청(sampling·elicitation 등)도 포함합니다.
+- **세션 유지** — 앱이 백그라운드로 가거나 네트워크가 바뀌어 터널이 끊겨도 Agent 세션은 살아 있습니다. 앱이 다시 접속하면 Gateway가 `initialize` 를 재생해 세션을 이어 줍니다.
+- **앱 재접속 대기** — 앱이 잠시 끊긴 사이 요청이 오면 바로 실패시키지 않고 설정한 시간(기본 10초)만큼 재접속을 기다립니다.
+- **시간 한도와 취소** — 앱이 응답하지 않으면 Agent에 오류를 돌려주고, 앱에는 `notifications/cancelled` 를 보냅니다.
+- **Web UI 관리**
+  - 서버 등록·설정, 앱 토큰과 Agent API 키 발급·폐기
+  - 관리자 계정 관리
+  - 실시간 연결·세션 현황, 강제 연결 끊기와 세션 종료
+- **로깅·모니터링**
+  - 모든 요청·응답 기록: 메서드, 도구, 상태, 소요 시간, 크기, 본문
+  - 민감한 키는 자동 마스킹하고, 서버별로 본문 기록을 끌 수 있습니다.
+  - 필터 검색, 실시간 보기, NDJSON 내보내기
+  - 요청 수·오류율·지연(p50/p95/p99) 지표, 메서드·도구별 통계
+  - 연결·인증 이벤트와 관리 작업 감사 로그
+- **Swift 패키지 `MCPGatewayKit`** — 앱에 몇 줄로 MCP 서버(도구·리소스·프롬프트)를 넣고 Gateway에 연결합니다.
+
+## 빠른 시작 (로컬 체험)
+
+```bash
+docker compose -f docker-compose.local.yml up --build
+docker compose -f docker-compose.local.yml logs gateway | grep -A3 "Initial admin"   # 1회용 관리자 비밀번호
+```
+
+- 관리 UI: http://localhost:8081 (첫 로그인 때 비밀번호를 바꿉니다)
+- Agent / 앱 접속: http://localhost:8080
+
+1. UI에서 **MCP 서버 추가** → **앱 토큰 발급**. 앱 토큰은 발급 화면에서 한 번만 보입니다.
+2. **Agent API 키 발급**. 접근할 서버를 고르면 Claude Code·JSON 설정 예시가 함께 나옵니다.
+3. 앱(또는 아래 데모)을 연결하고 Agent에서 도구를 호출합니다.
+
+앱 없이 시험하려면 Swift 데모를 쓰세요(macOS).
+
+```bash
+cd sdk/swift && swift run mcp-gateway-demo ws://localhost:8080/tunnel mgw_app_…
+claude mcp add --transport http demo http://localhost:8080/mcp/<slug> --header "Authorization: Bearer mgw_key_…"
+```
+
+## 운영 배포 (HTTPS)
+
+`docker-compose.yml` 은 Gateway와 Caddy(Let's Encrypt 인증서 자동 발급)를 함께 띄웁니다.
+
+```bash
+cp .env.example .env        # GATEWAY_DOMAIN, PUBLIC_URL, ADMIN_PASSWORD 등 설정
+docker compose up -d --build
+```
+
+- 인터넷에는 `/mcp/*`, `/tunnel`, `/healthz` 만 공개됩니다(Caddy에서 나머지는 404).
+- 관리 UI는 `127.0.0.1:8081` 에만 열립니다. 원격에서는 SSH 터널로 접속하세요.
+  `ssh -L 8081:127.0.0.1:8081 server` 후 http://localhost:8081 로 엽니다.
+  인터넷에 열어야 한다면 `deploy/Caddyfile` 의 IP 허용 목록 예시를 쓰세요.
+- 데이터(SQLite)는 `gateway-data` 볼륨에 저장됩니다. 백업은 볼륨의 `gateway.db*` 파일을 복사하면 됩니다.
+- 관리자 비밀번호를 잊었다면 `docker compose exec gateway node dist/cli/resetPassword.js admin` 을 실행하세요.
+
+빌드 없이 공개 이미지를 쓰려면 `docker-compose.yml` 의 `build: .` 를 지우고 `image: ghcr.io/yjinchoi/mcp-gateway:latest` 로 바꾸세요(amd64·arm64 제공).
+
+### 환경 변수
+
+| 변수 | 기본값 | 설명 |
+|---|---|---|
+| `PORT` | 8080 | 공개 포트 (MCP·터널) |
+| `ADMIN_PORT` | (없음) | 관리 UI·API 전용 포트. 비우면 공개 포트에서 함께 제공 |
+| `PUBLIC_URL` | 요청 Host | UI에 표시할 외부 URL |
+| `TRUST_PROXY` | false | 리버스 프록시 뒤에 있을 때 `true` (한 단계만 신뢰) |
+| `COOKIE_SECURE` | true | 관리 쿠키 Secure 속성. 로컬 HTTP 시험에서만 `false` |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | admin / (자동 생성) | 빈 DB에서 처음 만드는 관리자 |
+| `ADMIN_SESSION_TTL_HOURS` | 12 | 관리자 로그인 최대 유지 시간 (2시간 미사용 시 만료) |
+| `REQUEST_TIMEOUT_MS` | 60000 | 앱 응답 시간 한도 기본값 (서버별로 변경 가능) |
+| `WAIT_FOR_DEVICE_MS` | 10000 | 앱 재접속 대기 기본값 (서버별로 변경 가능) |
+| `SESSION_IDLE_TIMEOUT_MS` | 3600000 | Agent 세션 유휴 만료 |
+| `DEFAULT_RATE_LIMIT_PER_MIN` | 600 | API 키별 분당 요청 한도 기본값 (0 = 무제한) |
+| `LOG_RETENTION_DAYS` / `LOG_MAX_ROWS` | 14 / 500000 | 로그 보존 기간과 최대 행 수 |
+| `LOG_REDACT_KEYS` | | 추가로 마스킹할 JSON 키 (쉼표 구분) |
+| `MCP_ALLOWED_ORIGINS` | | `/mcp` 를 부를 수 있는 브라우저 Origin. 비우면 Origin 헤더가 있는 요청을 모두 거부 |
+| `MCP_BODY_LIMIT_BYTES` / `TUNNEL_MAX_PAYLOAD_BYTES` | 4 MiB / 16 MiB | 요청 본문·터널 메시지 최대 크기 |
+
+## iPhone 앱에 붙이기
+
+[`sdk/swift/README.md`](sdk/swift/README.md) 를 보세요. 요약하면 아래와 같습니다.
+
+```swift
+import MCPGatewayKit
+
+let server = MCPServer(name: "Notes", version: "1.0")
+server.addTool(name: "search_notes", description: "노트 검색",
+               inputSchema: ["type": "object", "properties": ["query": ["type": "string"]], "required": ["query"]]) { ctx in
+    let q = ctx.arguments["query"]?.stringValue ?? ""
+    return try .json(NoteStore.shared.search(q))
+}
+let gateway = GatewayClient(url: URL(string: "wss://gw.example.com/tunnel")!, token: keychainToken, server: server)
+gateway.start()   // scene active 때 start(), background 때 stop()
+```
+
+## 보안 설계
+
+- **비밀 값 저장** — 앱 토큰과 API 키는 256비트 난수이고, DB에는 SHA-256 해시만 저장합니다. 원문은 발급 때 한 번만 보입니다.
+- **토큰 범위**
+  - 앱 토큰은 한 서버에만 쓸 수 있습니다.
+  - API 키는 허용한 서버에만 쓸 수 있고, 만료일과 분당 요청 한도를 둘 수 있습니다.
+  - 폐기하면 연결과 세션이 즉시 끊깁니다.
+- **세션 격리** — Agent 세션은 만든 키와 서버에 묶여, 다른 키로 세션 ID를 재사용할 수 없습니다. 앱은 자기에게 열린 세션에만 메시지를 보낼 수 있습니다.
+- **열거 방지** — 없는 서버와 잘못된 키에 같은 401을 돌려줍니다. 인증에 반복 실패한 IP는 1분간 차단합니다.
+- **관리자 인증**
+  - 비밀번호는 scrypt로 저장하고 12자 이상이어야 합니다. 첫 로그인 때 변경을 강제합니다.
+  - 로그인 실패가 반복되면 계정과 IP를 잠급니다.
+  - 세션 쿠키는 `__Host-` 접두어에 HttpOnly·Secure·SameSite=Strict를 씁니다.
+  - 변경 요청에는 CSRF 토큰과 Origin 검사를 적용하고, 비밀번호를 바꾸면 다른 세션을 끊습니다.
+- **웹 보안** — 엄격한 CSP(`script-src 'self'`, 인라인 스크립트 없음), `frame-ancestors 'none'`, HSTS, `nosniff`, `no-referrer` 헤더를 붙이고, API 응답은 `no-store` 로 둡니다.
+- **MCP 엔드포인트** — DNS 리바인딩을 막기 위해 허용하지 않은 브라우저 Origin은 거부합니다. 요청 본문 크기를 제한하고, 키마다 동시 세션을 100개로 제한합니다.
+- **로그 개인정보** — `password`, `token`, `secret`, `authorization`, `api_key` 등의 값은 마스킹합니다. 서버별로 본문 기록을 끌 수 있고, 보존 기간이 지나면 자동 삭제됩니다.
+- **컨테이너**
+  - non-root 사용자로 읽기 전용 파일시스템에서 돌고, 모든 capability를 제거하고 `no-new-privileges` 를 켭니다.
+  - 런타임 이미지에서 npm을 뺐습니다.
+  - 관리 포트는 localhost에만 바인딩합니다.
+- **감사 로그** — 서버, 토큰, 키, 사용자 변경과 로그 내보내기, 강제 연결 해제를 누가 언제 했는지 기록합니다.
+
+자세한 프로토콜과 설계는 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 에 있습니다.
+
+## 개발
+
+```bash
+npm install && npm --prefix web install
+npm test                      # 게이트웨이 통합 테스트 (vitest)
+npm run build && npm run build:web
+COOKIE_SECURE=false ADMIN_PASSWORD=dev-password-123 npm run dev   # http://localhost:8080
+npm --prefix web run dev      # UI 개발 서버 (Vite, /api 프록시)
+npx tsx tools/fake-app.ts ws://localhost:8080 mgw_app_…   # 가짜 앱
+cd sdk/swift && swift test    # Swift SDK 테스트
+```
+
+Node.js 22 이상이 필요합니다(이미지에는 Node 24가 들어 있습니다).
+
+## 라이선스와 기여
+
+[MIT License](LICENSE). 이 저장소는 앱 사용자가 Gateway를 직접 운영할 수 있도록 공개했습니다.
+포크와 자체 수정은 자유롭지만 **외부 코드 기여(Pull Request)는 받지 않습니다**([CONTRIBUTING.md](CONTRIBUTING.md)).
+버그는 Issue로, 보안 취약점은 [SECURITY.md](SECURITY.md) 의 비공개 신고로 알려 주세요.

@@ -1,0 +1,51 @@
+# Production-style deployment: Caddy terminates TLS (automatic Let's Encrypt certificates) and
+# proxies to the gateway. The admin UI listens on a separate port bound to localhost only;
+# reach it through an SSH tunnel or VPN (see README), or expose it via Caddy with an IP allowlist.
+services:
+  gateway:
+    build: .
+    image: mcp-gateway:latest
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:
+      PORT: "8080"
+      ADMIN_PORT: "8081"
+      TRUST_PROXY: "true"
+      COOKIE_SECURE: "true"
+    volumes:
+      - gateway-data:/data
+    ports:
+      - "127.0.0.1:8081:8081"     # admin UI — localhost only
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    deploy:
+      resources:
+        limits:
+          memory: 512m
+
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    depends_on: [gateway]
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    environment:
+      GATEWAY_DOMAIN: ${GATEWAY_DOMAIN:?set GATEWAY_DOMAIN in .env}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+
+volumes:
+  gateway-data:
+  caddy-data:
+  caddy-config:

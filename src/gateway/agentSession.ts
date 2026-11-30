@@ -1,0 +1,359 @@
+import type { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
+import { randomId } from '../lib/crypto.js';
+import type { DeviceConnection } from './deviceConnection.js';
+import {
+  GatewayErrors,
+  idKey,
+  isErrorResponse,
+  isNotification,
+  isRequest,
+  isResponse,
+  type JsonRpcError,
+  type JsonRpcMessage,
+  type JsonRpcRequest,
+  type RpcId,
+} from './protocol.js';
+import type { Gateway } from './gateway.js';
+
+interface PendingRequest {
+  request: JsonRpcRequest;
+  startedAt: number;
+  connection: DeviceConnection | null;
+  timer: NodeJS.Timeout;
+  progressToken?: string | number;
+}
+
+interface PendingAppRequest {
+  request: JsonRpcRequest;
+  startedAt: number;
+}
+
+export class OfflineError extends Error {}
+
+/**
+ * One MCP session between an AI agent (over Streamable HTTP) and an app (over the tunnel).
+ *
+ * The gateway is a transparent JSON-RPC relay. Its only protocol-level intervention is
+ * *session resume*: if the app's tunnel drops and comes back, the gateway replays the
+ * agent's original `initialize` (+ `notifications/initialized`) on the new tunnel so the
+ * agent's session survives app restarts, backgrounding and network changes.
+ */
+export class AgentSession {
+  /** Id used inside the tunnel. Deliberately different from the agent-visible Mcp-Session-Id. */
+  readonly tunnelId = randomId(12);
+  mcpSessionId: string | null = null;
+  readonly createdAt = Date.now();
+  lastActivityAt = Date.now();
+  closed = false;
+  requestCount = 0;
+  protocolVersion: string | null = null;
+  clientInfo: { name?: string; version?: string } | null = null;
+
+  private connection: DeviceConnection | null = null;
+  private openedOn: DeviceConnection | null = null;
+  private connecting: Promise<DeviceConnection> | null = null;
+  private initRequest: JsonRpcRequest | null = null;
+  private initCompleted = false;
+  private initializedNotified = false;
+  private readonly pending = new Map<string, PendingRequest>();
+  private readonly appPending = new Map<string, PendingAppRequest>();
+  private readonly progress = new Map<string, RpcId>();
+  private readonly internal = new Map<string, (m: JsonRpcMessage) => void>();
+
+  constructor(
+    private readonly gw: Gateway,
+    readonly serverId: string,
+    readonly apiKey: { id: string; label: string },
+    readonly ip: string,
+    readonly transport: StreamableHTTPServerTransport,
+  ) {
+    transport.onmessage = (m) => void this.fromAgent(m as JsonRpcMessage);
+    transport.onerror = () => {
+      /* protocol errors are answered by the SDK; nothing to do */
+    };
+    transport.onclose = () => this.dispose('agent closed the session');
+  }
+
+  get connectionId(): string | null {
+    return this.connection?.id ?? null;
+  }
+
+  get pendingCount(): number {
+    return this.pending.size;
+  }
+
+  // ------------------------------------------------------------------ agent → app
+  private async fromAgent(msg: JsonRpcMessage): Promise<void> {
+    if (this.closed) return;
+    this.lastActivityAt = Date.now();
+
+    if (isRequest(msg)) {
+      this.requestCount++;
+      const cfg = this.gw.serverConfig(this.serverId);
+      const timeoutMs = cfg?.requestTimeoutMs ?? this.gw.config.defaultRequestTimeoutMs;
+      const key = idKey(msg.id);
+      const p: PendingRequest = {
+        request: msg,
+        startedAt: Date.now(),
+        connection: null,
+        timer: setTimeout(() => this.onTimeout(key), timeoutMs),
+      };
+      const pt = (msg.params?._meta as Record<string, unknown> | undefined)?.progressToken;
+      if (typeof pt === 'string' || typeof pt === 'number') {
+        p.progressToken = pt;
+        this.progress.set(String(pt), msg.id);
+      }
+      this.pending.set(key, p);
+      if (msg.method === 'initialize') {
+        this.initRequest = msg;
+        const params = msg.params ?? {};
+        this.protocolVersion = typeof params.protocolVersion === 'string' ? params.protocolVersion : null;
+        this.clientInfo = (params.clientInfo as { name?: string; version?: string }) ?? null;
+      }
+      let conn: DeviceConnection;
+      try {
+        conn = await this.ensureConnection(msg.method === 'initialize');
+      } catch (e) {
+        const err = e instanceof OfflineError ? GatewayErrors.APP_OFFLINE : GatewayErrors.RESUME_FAILED;
+        this.failPending(key, err, e instanceof OfflineError ? 'offline' : 'error');
+        if (msg.method === 'initialize') this.closeSoon();
+        return;
+      }
+      if (!this.pending.has(key)) return; // timed out / cancelled while waiting for the app
+      p.connection = conn;
+      conn.send({ type: 'message', session: this.tunnelId, message: msg });
+      return;
+    }
+
+    if (isNotification(msg)) {
+      if (msg.method === 'notifications/initialized') this.initializedNotified = true;
+      if (msg.method === 'notifications/cancelled') {
+        const rid = msg.params?.requestId;
+        if (typeof rid === 'string' || typeof rid === 'number') this.finishPending(idKey(rid), null, 'cancelled');
+      }
+      this.gw.logNotification(this, 'agent>app', msg);
+      const conn = this.connection?.isOpen ? this.connection : null;
+      if (conn && this.openedOn === conn) conn.send({ type: 'message', session: this.tunnelId, message: msg });
+      return;
+    }
+
+    if (isResponse(msg)) {
+      // Response to a request the app sent to the agent (sampling, elicitation, roots/list, ping).
+      const key = idKey(msg.id);
+      const p = this.appPending.get(key);
+      if (!p) return;
+      this.appPending.delete(key);
+      this.gw.logRequest(this, 'app>agent', p.request, msg, p.startedAt, isErrorResponse(msg) ? 'error' : 'ok');
+      const conn = this.connection?.isOpen ? this.connection : null;
+      conn?.send({ type: 'message', session: this.tunnelId, message: msg });
+    }
+  }
+
+  /**
+   * Returns an open tunnel with this session opened on it, (re)opening and replaying
+   * the initialize handshake when the session moved to a new connection.
+   */
+  private ensureConnection(isInitialize: boolean): Promise<DeviceConnection> {
+    if (this.connection?.isOpen && this.openedOn === this.connection) return Promise.resolve(this.connection);
+    this.connecting ??= (async () => {
+      const cfg = this.gw.serverConfig(this.serverId);
+      const waitMs = cfg?.waitForDeviceMs ?? this.gw.config.defaultWaitForDeviceMs;
+      const conn = await this.gw.waitForConnection(this.serverId, waitMs);
+      if (!conn) throw new OfflineError('app offline');
+      if (this.closed) throw new Error('session closed');
+      this.attach(conn);
+      const resuming = !isInitialize && this.initCompleted && this.initRequest;
+      if (resuming) {
+        try {
+          await this.replayInitialize(conn);
+        } catch (e) {
+          this.detach(conn, 'resume failed');
+          this.gw.logEvent('warn', 'session.resume_failed', this.serverId, `Session resume failed: ${(e as Error).message}`, {
+            session: this.mcpSessionId,
+          });
+          throw e;
+        }
+      }
+      return conn;
+    })().finally(() => {
+      this.connecting = null;
+    });
+    return this.connecting;
+  }
+
+  private attach(conn: DeviceConnection): void {
+    this.connection = conn;
+    this.openedOn = conn;
+    conn.sessions.add(this.tunnelId);
+    this.gw.bindSession(this, conn);
+    conn.send({ type: 'open', session: this.tunnelId, agent: { label: this.apiKey.label } });
+  }
+
+  private detach(conn: DeviceConnection, reason: string): void {
+    if (conn.isOpen && conn.sessions.has(this.tunnelId)) conn.send({ type: 'close', session: this.tunnelId, reason });
+    conn.sessions.delete(this.tunnelId);
+    this.gw.unbindSession(this);
+    if (this.connection === conn) this.connection = null;
+    if (this.openedOn === conn) this.openedOn = null;
+  }
+
+  private async replayInitialize(conn: DeviceConnection): Promise<void> {
+    const id = `gw-resume-${randomId(6)}`;
+    const req: JsonRpcRequest = { ...this.initRequest!, id };
+    const started = Date.now();
+    const res = await new Promise<JsonRpcMessage>((resolve, reject) => {
+      const t = setTimeout(() => {
+        this.internal.delete(idKey(id));
+        reject(new Error('resume timed out'));
+      }, Math.min(this.gw.config.defaultRequestTimeoutMs, 15_000));
+      this.internal.set(idKey(id), (m) => {
+        clearTimeout(t);
+        resolve(m);
+      });
+      conn.send({ type: 'message', session: this.tunnelId, message: req });
+    });
+    if (isErrorResponse(res)) throw new Error('app rejected re-initialize');
+    if (this.initializedNotified)
+      conn.send({ type: 'message', session: this.tunnelId, message: { jsonrpc: '2.0', method: 'notifications/initialized' } });
+    this.gw.logEvent('info', 'session.resumed', this.serverId, `Session resumed on connection ${conn.id}`, {
+      session: this.mcpSessionId,
+      ms: Date.now() - started,
+    });
+  }
+
+  // ------------------------------------------------------------------ app → agent
+  fromApp(conn: DeviceConnection, msg: JsonRpcMessage, relatedRequestId?: RpcId): void {
+    if (this.closed || conn !== this.connection) return;
+    this.lastActivityAt = Date.now();
+
+    if (isResponse(msg)) {
+      if (msg.id === null) return;
+      const key = idKey(msg.id);
+      const internal = this.internal.get(key);
+      if (internal) {
+        this.internal.delete(key);
+        internal(msg);
+        return;
+      }
+      const p = this.pending.get(key);
+      if (!p) return; // late response after timeout/cancel
+      if (p.request.method === 'initialize' && !isErrorResponse(msg)) {
+        this.initCompleted = true;
+        const r = (msg as { result: Record<string, unknown> }).result;
+        this.gw.store.saveServerHandshake(this.serverId, r.serverInfo, r.capabilities);
+      } else if (p.request.method === 'tools/list' && !isErrorResponse(msg) && !p.request.params?.cursor) {
+        const tools = (msg as { result: Record<string, unknown> }).result.tools;
+        if (Array.isArray(tools)) this.gw.store.saveServerTools(this.serverId, tools);
+      }
+      this.finishPending(key, msg, isErrorResponse(msg) ? 'error' : 'ok');
+      if (p.request.method === 'initialize' && isErrorResponse(msg)) this.closeSoon();
+      return;
+    }
+
+    if (isRequest(msg)) {
+      this.appPending.set(idKey(msg.id), { request: msg, startedAt: Date.now() });
+      void this.toAgent(msg, relatedRequestId);
+      return;
+    }
+
+    if (isNotification(msg)) {
+      let rel = relatedRequestId;
+      if (rel === undefined && msg.method === 'notifications/progress') {
+        const pt = msg.params?.progressToken;
+        if (pt !== undefined) rel = this.progress.get(String(pt));
+      }
+      this.gw.logNotification(this, 'app>agent', msg);
+      void this.toAgent(msg, rel);
+    }
+  }
+
+  private async toAgent(msg: JsonRpcMessage, relatedRequestId?: RpcId): Promise<void> {
+    try {
+      await this.transport.send(msg as JSONRPCMessage, relatedRequestId === undefined ? undefined : { relatedRequestId });
+    } catch {
+      // The agent's stream for that request is gone; nothing else we can do.
+    }
+  }
+
+  // ------------------------------------------------------------------ lifecycle
+  private finishPending(key: string, response: JsonRpcMessage | null, status: 'ok' | 'error' | 'timeout' | 'offline' | 'cancelled' | 'disconnected'): void {
+    const p = this.pending.get(key);
+    if (!p) return;
+    this.pending.delete(key);
+    clearTimeout(p.timer);
+    if (p.progressToken !== undefined) this.progress.delete(String(p.progressToken));
+    this.gw.logRequest(this, 'agent>app', p.request, response, p.startedAt, status, p.connection?.id ?? this.connection?.id ?? null);
+    if (response && status !== 'cancelled') void this.toAgent(response);
+  }
+
+  private failPending(key: string, err: { code: number; message: string }, status: 'timeout' | 'offline' | 'disconnected' | 'error'): void {
+    const p = this.pending.get(key);
+    if (!p) return;
+    const response: JsonRpcError = { jsonrpc: '2.0', id: p.request.id, error: { code: err.code, message: err.message } };
+    this.finishPending(key, response, status);
+  }
+
+  private onTimeout(key: string): void {
+    const p = this.pending.get(key);
+    if (!p) return;
+    this.failPending(key, GatewayErrors.TIMEOUT, 'timeout');
+    // Tell the app to stop working on it.
+    p.connection?.send({
+      type: 'message',
+      session: this.tunnelId,
+      message: { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: p.request.id, reason: 'gateway timeout' } },
+    });
+  }
+
+  /** Called when the tunnel this session lives on goes away. The session itself survives. */
+  onConnectionLost(conn: DeviceConnection): void {
+    if (this.connection !== conn) return;
+    this.connection = null;
+    for (const [key, p] of [...this.pending]) {
+      if (p.connection === conn) this.failPending(key, GatewayErrors.APP_DISCONNECTED, 'disconnected');
+    }
+    this.appPending.clear();
+    for (const [key, resolve] of this.internal) {
+      this.internal.delete(key);
+      resolve({ jsonrpc: '2.0', id: null, error: { code: GatewayErrors.APP_DISCONNECTED.code, message: 'disconnected' } });
+    }
+  }
+
+  /** The app closed the session on its side; end the agent session too. */
+  onAppClosed(conn: DeviceConnection): void {
+    conn.sessions.delete(this.tunnelId); // don't echo a close frame back
+    void this.transport.close();
+    this.dispose('app closed the session');
+  }
+
+  private closeSoon(): void {
+    setTimeout(() => void this.transport.close(), 1000).unref();
+  }
+
+  dispose(reason: string): void {
+    if (this.closed) return;
+    this.closed = true;
+    for (const key of [...this.pending.keys()]) this.failPending(key, GatewayErrors.SESSION_CLOSED, 'disconnected');
+    if (this.connection) this.detach(this.connection, reason);
+    this.connection = null;
+    this.gw.removeSession(this, reason);
+  }
+
+  snapshot() {
+    return {
+      id: this.mcpSessionId,
+      serverId: this.serverId,
+      apiKeyId: this.apiKey.id,
+      apiKeyLabel: this.apiKey.label,
+      clientInfo: this.clientInfo,
+      protocolVersion: this.protocolVersion,
+      connectionId: this.connection?.id ?? null,
+      ip: this.ip,
+      createdAt: this.createdAt,
+      lastActivityAt: this.lastActivityAt,
+      requestCount: this.requestCount,
+      pending: this.pending.size,
+    };
+  }
+}

@@ -1,0 +1,325 @@
+import type { Config } from '../config.js';
+import type { Store, ServerRow } from '../store.js';
+import type { LiveBus, LogWriter, Direction, TrafficStatus } from '../logging.js';
+import { createRedactor, serializeForLog } from '../lib/redact.js';
+import type { AgentSession } from './agentSession.js';
+import type { DeviceConnection, DeviceConnectionHandlers } from './deviceConnection.js';
+import type { JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, RpcId } from './protocol.js';
+import { isErrorResponse } from './protocol.js';
+
+/** Central registry of app tunnels and agent sessions, plus logging helpers. */
+export class Gateway implements DeviceConnectionHandlers {
+  private readonly connections = new Map<string, DeviceConnection>();
+  private readonly sessionsByMcpId = new Map<string, AgentSession>();
+  private readonly sessionsByTunnelId = new Map<string, AgentSession>();
+  private readonly waiters = new Map<string, Set<(c: DeviceConnection) => void>>();
+  private readonly serverCache = new Map<string, ServerRow | null>();
+  private readonly redact: (v: unknown) => unknown;
+  private readonly buckets = new Map<string, { tokens: number; at: number }>();
+  private reaper: NodeJS.Timeout;
+
+  constructor(
+    readonly config: Config,
+    readonly store: Store,
+    readonly log: LogWriter,
+    readonly bus: LiveBus,
+  ) {
+    this.redact = createRedactor(config.redactKeys);
+    this.reaper = setInterval(() => this.reapIdleSessions(), 60_000);
+    this.reaper.unref();
+  }
+
+  // ------------------------------------------------------------------ servers
+  serverConfig(id: string): ServerRow | null {
+    if (!this.serverCache.has(id)) this.serverCache.set(id, this.store.getServer(id));
+    return this.serverCache.get(id) ?? null;
+  }
+
+  /** Must be called after a server is changed or deleted. Enforces disable/delete immediately. */
+  invalidateServer(id: string): void {
+    this.serverCache.delete(id);
+    const s = this.serverConfig(id);
+    if (!s || !s.enabled) {
+      const reason = s ? 'server disabled' : 'server deleted';
+      for (const sess of this.listSessions().filter((x) => x.serverId === id)) void sess.transport.close();
+      for (const c of this.listConnections().filter((x) => x.serverId === id)) c.close(4403, reason);
+    }
+    this.publishStatus();
+  }
+
+  // ------------------------------------------------------------------ connections
+  addConnection(conn: DeviceConnection): void {
+    this.connections.set(conn.id, conn);
+    const server = this.serverConfig(conn.serverId);
+    conn.send({
+      type: 'welcome',
+      protocol: 1,
+      connectionId: conn.id,
+      server: { id: conn.serverId, slug: server?.slug ?? '', name: server?.name ?? '' },
+      heartbeatSec: 20,
+    });
+    this.logEvent('info', 'app.connected', conn.serverId, `App connected (${conn.tokenLabel}) from ${conn.ip}`, {
+      connectionId: conn.id,
+      tokenId: conn.tokenId,
+    });
+    const ws = this.waiters.get(conn.serverId);
+    if (ws) {
+      this.waiters.delete(conn.serverId);
+      for (const w of ws) w(conn);
+    }
+    this.publishStatus();
+  }
+
+  listConnections(): DeviceConnection[] {
+    return [...this.connections.values()];
+  }
+
+  getConnection(id: string): DeviceConnection | undefined {
+    return this.connections.get(id);
+  }
+
+  /** The most recently connected open tunnel for a server. */
+  pickConnection(serverId: string): DeviceConnection | null {
+    let best: DeviceConnection | null = null;
+    for (const c of this.connections.values())
+      if (c.serverId === serverId && c.isOpen && (!best || c.connectedAt > best.connectedAt)) best = c;
+    return best;
+  }
+
+  waitForConnection(serverId: string, ms: number): Promise<DeviceConnection | null> {
+    const now = this.pickConnection(serverId);
+    if (now || ms <= 0) return Promise.resolve(now);
+    return new Promise((resolve) => {
+      const set = this.waiters.get(serverId) ?? new Set();
+      this.waiters.set(serverId, set);
+      const done = (c: DeviceConnection | null) => {
+        clearTimeout(t);
+        set.delete(done);
+        resolve(c);
+      };
+      const t = setTimeout(() => done(null), ms);
+      set.add(done);
+    });
+  }
+
+  disconnectToken(tokenId: string, reason: string): void {
+    for (const c of this.connections.values()) if (c.tokenId === tokenId) c.close(4401, reason);
+  }
+
+  // DeviceConnectionHandlers
+  onMessage(conn: DeviceConnection, session: string, message: JsonRpcMessage, rel?: RpcId): void {
+    this.sessionsByTunnelId.get(session)?.fromApp(conn, message, rel);
+  }
+
+  onSessionClose(conn: DeviceConnection, session: string): void {
+    this.sessionsByTunnelId.get(session)?.onAppClosed(conn);
+  }
+
+  onHello(conn: DeviceConnection): void {
+    this.logEvent('info', 'app.hello', conn.serverId, `App identified: ${describeDevice(conn)}`, {
+      connectionId: conn.id,
+      ...conn.info,
+    });
+    this.publishStatus();
+  }
+
+  onClose(conn: DeviceConnection, code: number, reason: string): void {
+    this.connections.delete(conn.id);
+    for (const tid of conn.sessions) this.sessionsByTunnelId.get(tid)?.onConnectionLost(conn);
+    conn.sessions.clear();
+    this.logEvent('info', 'app.disconnected', conn.serverId, `App disconnected (code ${code}${reason ? `: ${reason}` : ''})`, {
+      connectionId: conn.id,
+      durationMs: Date.now() - conn.connectedAt,
+    });
+    this.publishStatus();
+  }
+
+  onProtocolError(conn: DeviceConnection, message: string): void {
+    conn.send({ type: 'error', code: 'protocol_error', message });
+    this.logEvent('warn', 'app.protocol_error', conn.serverId, `Tunnel protocol error: ${message}`, { connectionId: conn.id });
+  }
+
+  // ------------------------------------------------------------------ sessions
+  registerSession(s: AgentSession, mcpSessionId: string): void {
+    s.mcpSessionId = mcpSessionId;
+    this.sessionsByMcpId.set(mcpSessionId, s);
+    this.sessionsByTunnelId.set(s.tunnelId, s);
+    this.logEvent('info', 'session.opened', s.serverId, `Agent session opened (${s.apiKey.label})`, {
+      session: mcpSessionId,
+      apiKeyId: s.apiKey.id,
+      ip: s.ip,
+    });
+    this.publishStatus();
+  }
+
+  getSession(mcpSessionId: string): AgentSession | undefined {
+    return this.sessionsByMcpId.get(mcpSessionId);
+  }
+
+  listSessions(): AgentSession[] {
+    return [...this.sessionsByMcpId.values()];
+  }
+
+  bindSession(_s: AgentSession, _conn: DeviceConnection): void {
+    this.publishStatus();
+  }
+
+  unbindSession(_s: AgentSession): void {
+    this.publishStatus();
+  }
+
+  removeSession(s: AgentSession, reason: string): void {
+    if (s.mcpSessionId) this.sessionsByMcpId.delete(s.mcpSessionId);
+    this.sessionsByTunnelId.delete(s.tunnelId);
+    if (s.mcpSessionId)
+      this.logEvent('info', 'session.closed', s.serverId, `Agent session closed: ${reason}`, {
+        session: s.mcpSessionId,
+        requests: s.requestCount,
+      });
+    this.publishStatus();
+  }
+
+  closeSessionsForApiKey(apiKeyId: string): void {
+    for (const s of this.listSessions()) if (s.apiKey.id === apiKeyId) void s.transport.close();
+  }
+
+  private reapIdleSessions(): void {
+    const cutoff = Date.now() - this.config.sessionIdleTimeoutMs;
+    for (const s of this.listSessions()) if (s.lastActivityAt < cutoff && s.pendingCount === 0) void s.transport.close();
+    for (const [k, b] of this.buckets) if (Date.now() - b.at > 120_000) this.buckets.delete(k);
+  }
+
+  // ------------------------------------------------------------------ rate limiting
+  /** Token bucket per API key. Returns true if the request may proceed. */
+  allowRequest(keyId: string, perMin: number | null): boolean {
+    const limit = perMin ?? this.config.defaultRateLimitPerMin;
+    if (!limit) return true;
+    const now = Date.now();
+    const b = this.buckets.get(keyId) ?? { tokens: limit, at: now };
+    b.tokens = Math.min(limit, b.tokens + ((now - b.at) / 60_000) * limit);
+    b.at = now;
+    this.buckets.set(keyId, b);
+    if (b.tokens < 1) return false;
+    b.tokens -= 1;
+    return true;
+  }
+
+  // ------------------------------------------------------------------ logging
+  private body(serverId: string, value: unknown): { text: string | null; bytes: number | null } {
+    const cfg = this.serverConfig(serverId);
+    const raw = JSON.stringify(value) ?? '';
+    const bytes = Buffer.byteLength(raw);
+    if (cfg && !cfg.logPayloads) return { text: null, bytes };
+    const s = serializeForLog(this.redact(value), cfg?.maxLoggedPayloadBytes ?? 65536);
+    return { text: s.text, bytes };
+  }
+
+  logRequest(
+    s: AgentSession,
+    direction: Direction,
+    req: JsonRpcRequest,
+    res: JsonRpcMessage | null,
+    startedAt: number,
+    status: TrafficStatus,
+    connectionId: string | null = s.connectionId,
+  ): void {
+    const rq = this.body(s.serverId, req);
+    const rs = res ? this.body(s.serverId, res) : { text: null, bytes: null };
+    const err = res && isErrorResponse(res) ? res.error : null;
+    const toolName = req.method === 'tools/call' && typeof req.params?.name === 'string' ? req.params.name : null;
+    this.log.traffic({
+      ts: startedAt,
+      serverId: s.serverId,
+      sessionId: s.mcpSessionId,
+      apiKeyId: s.apiKey.id,
+      connectionId,
+      direction,
+      kind: 'request',
+      method: req.method,
+      tool: toolName,
+      rpcId: String(req.id),
+      status: status === 'ok' && isToolError(res) ? 'error' : status,
+      errorCode: err?.code ?? null,
+      errorMessage: err?.message?.slice(0, 500) ?? (isToolError(res) ? 'tool returned isError' : null),
+      durationMs: Date.now() - startedAt,
+      requestBody: rq.text,
+      responseBody: rs.text,
+      requestBytes: rq.bytes,
+      responseBytes: rs.bytes,
+    });
+  }
+
+  logNotification(s: AgentSession, direction: Direction, n: JsonRpcNotification): void {
+    // Progress/log notifications can be very chatty; they are still recorded but bodies are capped by server settings.
+    const b = this.body(s.serverId, n);
+    this.log.traffic({
+      ts: Date.now(),
+      serverId: s.serverId,
+      sessionId: s.mcpSessionId,
+      apiKeyId: s.apiKey.id,
+      connectionId: s.connectionId,
+      direction,
+      kind: 'notification',
+      method: n.method,
+      tool: null,
+      rpcId: null,
+      status: 'sent',
+      errorCode: null,
+      errorMessage: null,
+      durationMs: null,
+      requestBody: b.text,
+      responseBody: null,
+      requestBytes: b.bytes,
+      responseBytes: null,
+    });
+  }
+
+  logEvent(level: 'info' | 'warn' | 'error', type: string, serverId: string | null, message: string, data?: unknown, actor?: string): void {
+    this.log.event({ ts: Date.now(), level, type, serverId, message, data, actor });
+  }
+
+  // ------------------------------------------------------------------ status
+  status() {
+    return {
+      connections: this.listConnections().map((c) => ({
+        id: c.id,
+        serverId: c.serverId,
+        tokenId: c.tokenId,
+        tokenLabel: c.tokenLabel,
+        ip: c.ip,
+        connectedAt: c.connectedAt,
+        lastSeenAt: c.lastSeenAt,
+        sessions: c.sessions.size,
+        framesIn: c.framesIn,
+        framesOut: c.framesOut,
+        info: c.info,
+      })),
+      sessions: this.listSessions().map((s) => s.snapshot()),
+    };
+  }
+
+  private statusTimer: NodeJS.Timeout | null = null;
+  private publishStatus(): void {
+    // Coalesce bursts of changes.
+    this.statusTimer ??= setTimeout(() => {
+      this.statusTimer = null;
+      this.bus.publish('status', this.status());
+    }, 200);
+  }
+
+  async shutdown(): Promise<void> {
+    clearInterval(this.reaper);
+    for (const s of this.listSessions()) await s.transport.close().catch(() => undefined);
+    for (const c of this.listConnections()) c.close(1001, 'gateway shutting down');
+  }
+}
+
+function isToolError(res: JsonRpcMessage | null): boolean {
+  return !!res && 'result' in res && (res.result as { isError?: unknown })?.isError === true;
+}
+
+export function describeDevice(c: DeviceConnection): string {
+  const a = c.info.app;
+  const d = c.info.device;
+  return [a?.name, a?.version && `v${a.version}`, d?.model, d?.system].filter(Boolean).join(' · ') || 'unknown app';
+}

@@ -1,0 +1,12 @@
+node_modules
+web/node_modules
+dist
+web/dist
+data
+.git
+.env
+*.log
+sdk
+test
+tools
+docs
