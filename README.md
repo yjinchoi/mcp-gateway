@@ -30,13 +30,37 @@ Gateway는 Agent의 요청을 터널로 앱에 넘기고 앱의 응답을 Agent�
   - 필터 검색, 실시간 보기, NDJSON 내보내기
   - 요청 수·오류율·지연(p50/p95/p99) 지표, 메서드·도구별 통계
   - 연결·인증 이벤트와 관리 작업 감사 로그
-- **Swift 패키지 `MCPGatewayKit`** — 앱에 몇 줄로 MCP 서버(도구·리소스·프롬프트)를 넣고 Gateway에 연결합니다.
+- **앱 연동 명세** — 앱 개발자와 AI Agent가 참조할 수 있는 상세 [프로토콜 명세](docs/PROTOCOL.md) (+ PDF)와 Swift 참고 구현을 제공합니다.
 
-## 빠른 시작 (로컬 체험)
+## 설치
+
+공개 Docker 이미지 `ghcr.io/yjinchoi/mcp-gateway` 를 씁니다. linux/amd64·arm64를 지원하고, 소스를 빌드할 필요가 없습니다.
+
+| 태그 | 내용 |
+|---|---|
+| `latest` | `main` 브랜치 최신 |
+| `0.1.0` 등 | 릴리스 버전. 운영에는 버전 고정을 권장합니다 |
+
+### 가장 간단한 실행 (한 줄)
 
 ```bash
-docker compose -f docker-compose.local.yml up --build
-docker compose -f docker-compose.local.yml logs gateway | grep -A3 "Initial admin"   # 1회용 관리자 비밀번호
+docker run -d --name mcp-gateway --restart unless-stopped \
+  -p 8080:8080 -p 127.0.0.1:8081:8081 \
+  -e ADMIN_PORT=8081 -e PUBLIC_URL=https://gw.example.com -e TRUST_PROXY=true \
+  -v mcp-gateway-data:/data \
+  ghcr.io/yjinchoi/mcp-gateway:latest
+docker logs mcp-gateway | grep -A3 "Initial admin"     # 1회용 관리자 비밀번호
+```
+
+- 이 방식은 HTTPS를 직접 제공하지 않습니다. 앞단에 리버스 프록시(TLS)를 두세요.
+- 프록시가 없다면 아래 「운영 배포」의 compose 구성을 쓰세요. Caddy가 인증서를 자동으로 발급합니다.
+
+### 로컬 체험 (HTTP)
+
+```bash
+curl -O https://raw.githubusercontent.com/yjinchoi/mcp-gateway/main/docker-compose.local.yml
+docker compose -f docker-compose.local.yml up -d
+docker compose -f docker-compose.local.yml logs gateway | grep -A3 "Initial admin"
 ```
 
 - 관리 UI: http://localhost:8081 (첫 로그인 때 비밀번호를 바꿉니다)
@@ -44,12 +68,13 @@ docker compose -f docker-compose.local.yml logs gateway | grep -A3 "Initial admi
 
 1. UI에서 **MCP 서버 추가** → **앱 토큰 발급**. 앱 토큰은 발급 화면에서 한 번만 보입니다.
 2. **Agent API 키 발급**. 접근할 서버를 고르면 Claude Code·JSON 설정 예시가 함께 나옵니다.
-3. 앱(또는 아래 데모)을 연결하고 Agent에서 도구를 호출합니다.
+3. 앱을 연결하고 Agent에서 도구를 호출합니다.
 
-앱 없이 시험하려면 Swift 데모를 쓰세요(macOS).
+앱 없이 시험하려면 저장소의 가짜 앱이나 Swift 데모(macOS)를 쓰세요.
 
 ```bash
-cd sdk/swift && swift run mcp-gateway-demo ws://localhost:8080/tunnel mgw_app_…
+npx tsx tools/fake-app.ts ws://localhost:8080 mgw_app_…
+# 또는: cd sdk/swift && swift run mcp-gateway-demo ws://localhost:8080/tunnel mgw_app_…
 claude mcp add --transport http demo http://localhost:8080/mcp/<slug> --header "Authorization: Bearer mgw_key_…"
 ```
 
@@ -58,9 +83,15 @@ claude mcp add --transport http demo http://localhost:8080/mcp/<slug> --header "
 `docker-compose.yml` 은 Gateway와 Caddy(Let's Encrypt 인증서 자동 발급)를 함께 띄웁니다.
 
 ```bash
+mkdir mcp-gateway && cd mcp-gateway
+for f in docker-compose.yml .env.example deploy/Caddyfile; do
+  curl -fsSL --create-dirs -o "$f" "https://raw.githubusercontent.com/yjinchoi/mcp-gateway/main/$f"
+done
 cp .env.example .env        # GATEWAY_DOMAIN, PUBLIC_URL, ADMIN_PASSWORD 등 설정
-docker compose up -d --build
+docker compose up -d
 ```
+
+업데이트는 `docker compose pull && docker compose up -d` 로 합니다. 데이터는 볼륨에 남습니다.
 
 - 인터넷에는 `/mcp/*`, `/tunnel`, `/healthz` 만 공개됩니다(Caddy에서 나머지는 404).
 - 관리 UI는 `127.0.0.1:8081` 에만 열립니다. 원격에서는 SSH 터널로 접속하세요.
@@ -68,8 +99,6 @@ docker compose up -d --build
   인터넷에 열어야 한다면 `deploy/Caddyfile` 의 IP 허용 목록 예시를 쓰세요.
 - 데이터(SQLite)는 `gateway-data` 볼륨에 저장됩니다. 백업은 볼륨의 `gateway.db*` 파일을 복사하면 됩니다.
 - 관리자 비밀번호를 잊었다면 `docker compose exec gateway node dist/cli/resetPassword.js admin` 을 실행하세요.
-
-빌드 없이 공개 이미지를 쓰려면 `docker-compose.yml` 의 `build: .` 를 지우고 `image: ghcr.io/yjinchoi/mcp-gateway:latest` 로 바꾸세요(amd64·arm64 제공).
 
 ### 환경 변수
 
@@ -91,9 +120,16 @@ docker compose up -d --build
 | `MCP_ALLOWED_ORIGINS` | | `/mcp` 를 부를 수 있는 브라우저 Origin. 비우면 Origin 헤더가 있는 요청을 모두 거부 |
 | `MCP_BODY_LIMIT_BYTES` / `TUNNEL_MAX_PAYLOAD_BYTES` | 4 MiB / 16 MiB | 요청 본문·터널 메시지 최대 크기 |
 
-## iPhone 앱에 붙이기
+## 앱에 붙이기
 
-[`sdk/swift/README.md`](sdk/swift/README.md) 를 보세요. 요약하면 아래와 같습니다.
+앱 쪽 SDK는 제공하지 않습니다. 앱은 **[프로토콜 명세](docs/PROTOCOL.md)** ([PDF](docs/PROTOCOL.pdf)) 를 보고 터널 클라이언트를 직접 구현합니다.
+명세에는 다음 내용이 들어 있습니다.
+
+- 프레임 형식, 세션 수명과 재개 규칙, 오류 코드
+- Swift·React Native 예제 코드
+- iOS 생명주기 가이드(자동 잠금 끄기 등), 보안 요구사항, 구현 점검표
+
+`sdk/swift` 는 참고 구현(예제)이며, 핵심은 아래와 같습니다.
 
 ```swift
 import MCPGatewayKit
@@ -131,7 +167,7 @@ gateway.start()   // scene active 때 start(), background 때 stop()
   - 관리 포트는 localhost에만 바인딩합니다.
 - **감사 로그** — 서버, 토큰, 키, 사용자 변경과 로그 내보내기, 강제 연결 해제를 누가 언제 했는지 기록합니다.
 
-자세한 프로토콜과 설계는 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 에 있습니다.
+앱 연동 규격은 [`docs/PROTOCOL.md`](docs/PROTOCOL.md), 내부 설계는 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 에 있습니다.
 
 ## 개발
 
@@ -141,6 +177,8 @@ npm test                      # 게이트웨이 통합 테스트 (vitest)
 npm run build && npm run build:web
 COOKIE_SECURE=false ADMIN_PASSWORD=dev-password-123 npm run dev   # http://localhost:8080
 npm --prefix web run dev      # UI 개발 서버 (Vite, /api 프록시)
+docs/pdf/build.sh             # docs/PROTOCOL.md → docs/PROTOCOL.pdf (pandoc + Chrome 필요)
+docker build -t ghcr.io/yjinchoi/mcp-gateway:latest .   # 이미지 직접 빌드
 npx tsx tools/fake-app.ts ws://localhost:8080 mgw_app_…   # 가짜 앱
 cd sdk/swift && swift test    # Swift SDK 테스트
 ```

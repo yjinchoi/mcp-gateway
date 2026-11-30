@@ -3,8 +3,7 @@
 # reach it through an SSH tunnel or VPN (see README), or expose it via Caddy with an IP allowlist.
 services:
   gateway:
-    build: .
-    image: mcp-gateway:latest
+    image: ghcr.io/yjinchoi/mcp-gateway:${MCP_GATEWAY_VERSION:-latest}
     restart: unless-stopped
     init: true
     env_file: .env

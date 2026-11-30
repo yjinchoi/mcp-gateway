@@ -1,9 +1,9 @@
-# Local trial without TLS: docker compose -f docker-compose.local.yml up --build
+# Local trial without TLS: docker compose -f docker-compose.local.yml up
+# (to use a locally built image: docker build -t ghcr.io/yjinchoi/mcp-gateway:latest .)
 # Admin UI: http://localhost:8081  MCP/tunnel: http://localhost:8080
 services:
   gateway:
-    build: .
-    image: mcp-gateway:latest
+    image: ghcr.io/yjinchoi/mcp-gateway:${MCP_GATEWAY_VERSION:-latest}
     init: true
     environment:
       PORT: "8080"

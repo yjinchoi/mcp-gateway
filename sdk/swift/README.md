@@ -1,4 +1,6 @@
-# MCPGatewayKit
+# MCPGatewayKit (참고 구현)
+
+> 앱 쪽 SDK는 공식 제공하지 않습니다. 이 패키지는 [프로토콜 명세](../../docs/PROTOCOL.md)를 Swift로 구현한 **예제** 입니다. 그대로 쓰거나 복사해 고쳐 써도 되지만, 기준은 명세입니다.
 
 iPhone·iPad(그리고 macOS·tvOS·watchOS·visionOS) 앱 안에 MCP 서버를 두고, MCP Gateway를 통해 외부 AI Agent에 공개하는 Swift 패키지입니다.
 외부 의존성 없이 Foundation(`URLSessionWebSocketTask`)만 씁니다.

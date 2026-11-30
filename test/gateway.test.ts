@@ -196,6 +196,39 @@ describe('MCP relay', () => {
     await expect(new FakeApp(wsBase, t.token).connect()).rejects.toThrow('401');
   });
 
+  it('isolates concurrent sessions that use the same JSON-RPC ids', async () => {
+    const app = new FakeApp(wsBase, appToken);
+    await app.connect();
+    const a = await connectAgent(base, 'notes', key);
+    const b = await connectAgent(base, 'notes', key);
+    const [ra, rb] = await Promise.all([
+      a.client.callTool({ name: 'echo', arguments: { who: 'a' } }),
+      b.client.callTool({ name: 'echo', arguments: { who: 'b' } }),
+    ]);
+    expect((ra.content as { text: string }[])[0]!.text).toBe('{"who":"a"}');
+    expect((rb.content as { text: string }[])[0]!.text).toBe('{"who":"b"}');
+    await a.client.close();
+    await b.client.close();
+    await app.close();
+  });
+
+  it('ends the agent session when the app sends close, and reports unknown sessions', async () => {
+    const app = new FakeApp(wsBase, appToken);
+    await app.connect();
+    const { client, transport } = await connectAgent(base, 'notes', key);
+    const sid = [...app.sessions][0]!;
+    app.send({ type: 'close', session: sid });
+    await waitFor(() => !rt.gw.getSession(transport.sessionId!));
+    await expect(client.listTools()).rejects.toThrow();
+    app.send({ type: 'message', session: 'nope', message: { jsonrpc: '2.0', method: 'x' } });
+    await waitFor(() => app.frames.some((f) => f.type === 'error' && /unknown session/.test(f.message)));
+    app.ws.send('not json');
+    await waitFor(() => app.frames.some((f) => f.type === 'error' && /not valid JSON/.test(f.message)));
+    expect(app.ws.readyState).toBe(app.ws.OPEN);
+    await client.close().catch(() => undefined);
+    await app.close();
+  });
+
   it('enforces the per-key rate limit', async () => {
     const limited = rt.store.createApiKey({ label: 'limited', allServers: true, serverIds: [], rateLimitPerMin: 2 }).token;
     const post = () =>

@@ -38,10 +38,12 @@ src/
     auth.ts             로그인, 세션 쿠키, CSRF, 비밀번호 정책
     routes.ts           관리 REST API, 지표, 로그 조회·내보내기, SSE
 web/                    관리 UI (React + Vite, 외부 CDN 없음)
-sdk/swift/              MCPGatewayKit (앱용 Swift 패키지) + 데모 실행 파일
+sdk/swift/              Swift 참고 구현(MCPGatewayKit) + 데모 실행 파일 — 앱 쪽 SDK는 공식 제공하지 않음
 ```
 
 ## 3. 터널 프로토콜 (`mcp-gateway.v1`)
+
+> 앱 구현의 기준 문서는 [PROTOCOL.md](PROTOCOL.md) 입니다. 이 절은 요약입니다.
 
 WebSocket 텍스트 프레임이고 JSON이다. 인증은 업그레이드 요청의 `Authorization: Bearer mgw_app_…` 로 한다(실패 시 HTTP 401, 업그레이드 안 됨).
 
@@ -95,7 +97,13 @@ HTTP 수준: 401(키 없음·잘못됨·범위 밖·없는 서버), 403(허용�
 - `events` 테이블: 앱 연결·해제, 세션 열림·닫힘·재개, 인증 실패, 관리 작업 감사(`audit.*`)를 기록한다.
 - 지표는 `traffic` 을 시간 구간별로 집계한다(1h/6h/24h/7d). p50/p95/p99는 최근 2만 건 표본으로 계산한다.
 
-## 6. 확장성 메모
+## 6. 범위와 확장성 메모
+
+이 프로젝트는 개인·소규모 자가 운영을 대상으로 합니다. 다음 기능은 범위 밖입니다.
+
+- OAuth: Agent 인증은 API 키로 합니다.
+- 오프라인 앱 깨우기(푸시): 앱은 사용 중 화면을 켜 두는 것을 전제로 합니다.
+- 여러 인스턴스 확장
 
 - 상태(세션·연결)는 메모리에 있으므로 **단일 인스턴스** 전제다. 수평 확장이 필요하면 slug 기준 고정 라우팅(sticky)이나 세션 레지스트리 공유(Redis)와 노드 간 전달이 필요하다.
 - 로그가 아주 많으면 SQLite 대신 외부 저장소(ClickHouse·Loki 등)로 보내도록 `LogWriter` 를 바꾸면 된다.
