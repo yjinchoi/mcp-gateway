@@ -3,6 +3,7 @@
  *   docker compose exec gateway node dist/cli/resetPassword.js <username>
  * Prints a new random password; the user must change it at next login. All sessions of the user are revoked.
  */
+import fs from 'node:fs';
 import { loadConfig } from '../config.js';
 import { openDatabase } from '../db.js';
 import { Store } from '../store.js';
@@ -13,7 +14,21 @@ if (!username) {
   console.error('usage: resetPassword <username>');
   process.exit(2);
 }
-const db = openDatabase(loadConfig().dataDir);
+const cfg = loadConfig();
+// `docker exec` runs as root: act as the owner of the data directory so files created by
+// SQLite (WAL/SHM) stay writable for the gateway process.
+if (typeof process.getuid === 'function' && process.getuid() === 0) {
+  try {
+    const st = fs.statSync(cfg.dataDir);
+    if (st.uid !== 0) {
+      process.setgid!(st.gid);
+      process.setuid!(st.uid);
+    }
+  } catch {
+    /* fall through: openDatabase reports the problem */
+  }
+}
+const db = openDatabase(cfg.dataDir);
 const store = new Store(db);
 let user = store.getUserByName(username);
 const password = randomId(15);

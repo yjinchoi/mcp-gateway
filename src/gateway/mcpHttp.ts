@@ -75,6 +75,8 @@ export function registerMcpEndpoint(app: FastifyInstance, gw: Gateway): void {
     }
 
     reply.hijack();
+    // Reverse proxies such as nginx (incl. Synology DSM) must not buffer SSE streams.
+    reply.raw.setHeader('X-Accel-Buffering', 'no');
     try {
       await session.transport.handleRequest(req.raw, reply.raw, req.body);
     } catch (e) {

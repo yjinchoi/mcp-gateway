@@ -148,8 +148,38 @@ const MIGRATIONS: string[] = [
   `,
 ];
 
+/** Explains the most common deployment mistake: a data directory the process cannot write. */
+export class DataDirError extends Error {}
+
+function assertWritable(dataDir: string): void {
+  try {
+    fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+    fs.accessSync(dataDir, fs.constants.W_OK | fs.constants.X_OK);
+  } catch {
+    const uid = typeof process.getuid === 'function' ? process.getuid() : '?';
+    const gid = typeof process.getgid === 'function' ? process.getgid() : '?';
+    let owner = 'unknown';
+    try {
+      const st = fs.statSync(dataDir);
+      owner = `${st.uid}:${st.gid}`;
+    } catch {
+      /* missing */
+    }
+    throw new DataDirError(
+      [
+        `Data directory "${dataDir}" is not writable by this process (uid:gid ${uid}:${gid}; directory owner ${owner}).`,
+        'This usually happens when a host folder (e.g. a NAS shared folder) is mounted at /data.',
+        'Fix one of:',
+        `  - run the container as the folder owner: set PUID=${owner.split(':')[0]} PGID=${owner.split(':')[1] ?? ''} (image starts as root and drops privileges), or --user ${owner}`,
+        `  - give the folder to the container user on the host: sudo chown -R ${uid}:${gid} <host folder>`,
+        '  - use a Docker named volume instead of a host folder',
+      ].join('\n'),
+    );
+  }
+}
+
 export function openDatabase(dataDir: string): DB {
-  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
+  assertWritable(dataDir);
   const db = new Database(path.join(dataDir, 'gateway.db'));
   db.pragma('journal_mode = WAL');
   db.pragma('synchronous = NORMAL');

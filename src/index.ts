@@ -1,5 +1,5 @@
 import { loadConfig } from './config.js';
-import { openDatabase } from './db.js';
+import { DataDirError, openDatabase } from './db.js';
 import { createRuntime } from './app.js';
 
 async function main() {
@@ -38,6 +38,7 @@ async function main() {
 }
 
 main().catch((e) => {
-  console.error(e);
+  if (e instanceof DataDirError) console.error(`\nERROR: ${e.message}\n`);
+  else console.error(e);
   process.exit(1);
 });

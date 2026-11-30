@@ -88,6 +88,42 @@ npx tsx tools/fake-app.ts ws://localhost:8080 mgw_app_…
 claude mcp add --transport http demo http://localhost:8080/mcp/<slug> --header "Authorization: Bearer mgw_key_…"
 ```
 
+### 데이터 폴더와 실행 사용자 (NAS 포함)
+
+- 데이터는 컨테이너의 `/data` 에 저장됩니다. Docker 볼륨이나 호스트 폴더를 연결하세요.
+- **Gateway는 root로 실행되지 않습니다.**
+  - 컨테이너는 root로 시작해 `/data` 권한만 맞춘 뒤, `PUID:PGID`(기본 `1000:1000`) 사용자로 내려가서 실행됩니다.
+  - `--user`(compose의 `user:`)로 직접 사용자를 지정하면 이 단계를 건너뜁니다. 이때는 그 사용자가 `/data` 에 쓸 수 있어야 합니다.
+- **NAS 공유 폴더를 연결할 때**(Synology·QNAP 등)는 `PUID`/`PGID` 를 그 폴더 소유자(NAS 계정)의 uid/gid로 주세요.
+  - 이렇게 하면 폴더 소유자를 바꾸지 않고 그대로 씁니다.
+  - 주지 않으면 폴더 소유자를 `1000:1000` 으로 바꿉니다.
+- **보안 옵션을 쓸 때**: `cap_drop: [ALL]` 로 권한을 모두 뺀다면, 시작 단계에 필요한 `cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETUID, SETGID]` 를 함께 주세요. 저장소의 compose 파일에는 들어 있습니다.
+  - 이 권한은 시작 스크립트만 씁니다. Gateway 프로세스는 일반 사용자라 권한이 없습니다.
+
+#### Synology NAS (Container Manager)
+
+1. **폴더 만들기**: File Station에서 데이터 폴더를 만듭니다. 예: `docker/mcp-gateway`
+2. **NAS 계정의 uid/gid 확인**: SSH로 접속해 `id 사용자이름` 을 실행합니다. 예: `uid=1026(me) gid=100(users)`
+3. **이미지 받기**: Container Manager → 레지스트리에서 `yjinchoi/mcp-gateway` 를 받습니다. 또는 이미지 → 추가 → URL에서 `ghcr.io/yjinchoi/mcp-gateway` 를 입력합니다.
+4. **컨테이너 만들기**:
+   - **포트**: 로컬 포트 `8080` → 컨테이너 `8080`, 로컬 포트 `8081` → 컨테이너 `8081`
+     - 8081(관리 UI)은 공유기에서 포트 포워딩하지 마세요.
+     - 외부 공개는 DSM 「로그인 포털 → 고급 → 역방향 프록시」로 HTTPS → `localhost:8080` 을 연결하고, 사용자 지정 헤더에서 **WebSocket** 을 추가하세요.
+   - **볼륨**: `docker/mcp-gateway` → `/data`
+   - **환경 변수**:
+
+     | 변수 | 값 |
+     |---|---|
+     | `PUID` / `PGID` | 2번에서 확인한 uid / gid (예: `1026` / `100`) |
+     | `ADMIN_PORT` | `8081` |
+     | `PUBLIC_URL` | 예: `https://gw.내도메인` |
+     | `TRUST_PROXY` | `true` |
+     | `ADMIN_PASSWORD` | 처음 관리자 비밀번호. 비우면 로그에 1회용 비밀번호가 출력됩니다 |
+
+5. **관리 UI 열기**: 같은 네트워크에서 `http://NAS주소:8081` 로 접속합니다.
+   - HTTPS가 아니면 로그인 쿠키가 막히므로, 환경 변수에 `COOKIE_SECURE=false` 를 넣어야 합니다.
+   - 이 설정은 관리 포트를 외부에 열지 않는 경우에만 쓰세요.
+
 ## 운영 배포 (HTTPS)
 
 `docker-compose.yml` 은 Gateway와 Caddy(Let's Encrypt 인증서 자동 발급)를 함께 띄웁니다.
@@ -108,13 +144,14 @@ docker compose up -d
   `ssh -L 8081:127.0.0.1:8081 server` 후 http://localhost:8081 로 엽니다.
   인터넷에 열어야 한다면 `deploy/Caddyfile` 의 IP 허용 목록 예시를 쓰세요.
 - 데이터(SQLite)는 `gateway-data` 볼륨에 저장됩니다. 백업은 볼륨의 `gateway.db*` 파일을 복사하면 됩니다.
-- 관리자 비밀번호를 잊었다면 `docker compose exec gateway node dist/cli/resetPassword.js admin` 을 실행하세요.
+- 관리자 비밀번호를 잊었다면 `docker compose exec gateway node dist/cli/resetPassword.js admin` 을 실행하세요. 데이터 폴더 소유자 권한으로 실행되므로 파일 권한이 꼬이지 않습니다.
 
 ### 환경 변수
 
 | 변수 | 기본값 | 설명 |
 |---|---|---|
 | `PORT` | 8080 | 공개 포트 (MCP·터널) |
+| `PUID` / `PGID` | 1000 / 1000 | Gateway를 실행할 uid/gid. `/data` 소유자로 맞추면 NAS 폴더 권한을 바꾸지 않음 |
 | `ADMIN_PORT` | (없음) | 관리 UI·API 전용 포트. 비우면 공개 포트에서 함께 제공 |
 | `PUBLIC_URL` | 요청 Host | UI에 표시할 외부 URL |
 | `TRUST_PROXY` | false | 리버스 프록시 뒤에 있을 때 `true` (한 단계만 신뢰) |
