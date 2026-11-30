@@ -95,6 +95,15 @@ export class AdminAuth {
       const parsed = loginBody.safeParse(req.body);
       if (!parsed.success) return reply.code(400).send({ error: 'invalid_request' });
       const { username, password } = parsed.data;
+      // A Secure cookie set for a page served over plain HTTP is silently dropped by the browser,
+      // which looks like "login works but nothing else does". Detect it from the page's Origin.
+      if (this.cfg.cookieSecure && insecureOrigin(req.headers.origin)) {
+        return reply.code(400).send({
+          error: 'insecure_transport',
+          message:
+            'HTTPS가 아닌 주소(http://)로 접속해 로그인 쿠키를 저장할 수 없습니다. HTTPS로 접속하거나, 내부망에서만 쓰는 경우 컨테이너 환경 변수에 COOKIE_SECURE=false 를 넣고 다시 시작하세요.',
+        });
+      }
       const ukey = username.toLowerCase();
       if (this.ipFailures.blocked(req.ip) || this.userFailures.blocked(ukey)) {
         return reply.code(429).header('Retry-After', '900').send({ error: 'too_many_attempts', message: 'Too many failed attempts. Try again later.' });
@@ -179,6 +188,17 @@ export class AdminAuth {
       return reply.code(403).send({ error: 'password_change_required' });
     }
   };
+}
+
+/** True for an http:// page origin other than loopback (browsers accept Secure cookies only on https or localhost). */
+export function insecureOrigin(origin: string | undefined): boolean {
+  if (!origin) return false;
+  try {
+    const u = new URL(origin);
+    return u.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(u.hostname);
+  } catch {
+    return false;
+  }
 }
 
 export function publicUser(u: UserRow) {

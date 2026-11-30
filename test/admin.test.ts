@@ -1,4 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import http from 'node:http';
 import { startGateway } from './helpers.js';
 import type { Runtime } from '../src/app.js';
 
@@ -111,6 +112,36 @@ describe('admin API', () => {
     let last = 0;
     for (let i = 0; i < 11; i++) last = (await s.login('admin', `bad-${i}`)).status;
     expect(last).toBe(429);
+  });
+
+  it('explains instead of silently failing when a Secure cookie is used over plain HTTP', async () => {
+    const g = await startGateway({ cookieSecure: true });
+    try {
+      await g.rt.auth.bootstrap();
+      const login = (pageHost: string) =>
+        new Promise<{ status: number; body: string }>((resolve, reject) => {
+          const u = new URL(`${g.base}/api/auth/login`);
+          const req = http.request(
+            { host: u.hostname, port: u.port, path: u.pathname, method: 'POST',
+              headers: { host: pageHost, origin: `http://${pageHost}`, 'content-type': 'application/json' } },
+            (res) => {
+              let b = '';
+              res.on('data', (c) => (b += c));
+              res.on('end', () => resolve({ status: res.statusCode!, body: b }));
+            },
+          );
+          req.on('error', reject);
+          req.end(JSON.stringify({ username: 'admin', password: 'x' }));
+        });
+      // Page opened as http://192.168.0.10:8081 → explained error
+      const r = await login('192.168.0.10:8081');
+      expect(r.status).toBe(400);
+      expect(JSON.parse(r.body).error).toBe('insecure_transport');
+      // http://localhost (e.g. an SSH tunnel) is fine: browsers accept Secure cookies there
+      expect((await login('localhost:8081')).status).toBe(401);
+    } finally {
+      await g.rt.close();
+    }
   });
 
   it('sets security headers', async () => {
