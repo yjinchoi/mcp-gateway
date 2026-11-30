@@ -173,6 +173,7 @@ export interface User {
 export interface Info {
   version: string;
   publicUrl: string;
+  publicUrlConfigured: boolean;
   mcpUrlTemplate: string;
   tunnelUrl: string;
   defaults: { requestTimeoutMs: number; waitForDeviceMs: number; rateLimitPerMin: number; logRetentionDays: number };

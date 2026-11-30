@@ -69,24 +69,31 @@ export function Field({ label, hint, children }: { label: string; hint?: ReactNo
 
 export function Modal({ title, onClose, children, wide }: { title: string; onClose: () => void; children: ReactNode; wide?: boolean }) {
   const ref = useRef<HTMLDialogElement>(null);
+  // Keep the latest onClose without re-running the open/close effect: callers usually pass
+  // an inline arrow, and re-opening the dialog on every render would steal focus.
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
   useEffect(() => {
     const d = ref.current!;
     d.showModal();
+    // showModal() focuses the first focusable element (the close button); prefer the first field.
+    const field = d.querySelector<HTMLElement>('.modal-body input:not([type=hidden]), .modal-body textarea, .modal-body select');
+    field?.focus();
     const onCancel = (e: Event) => {
       e.preventDefault();
-      onClose();
+      onCloseRef.current();
     };
     d.addEventListener('cancel', onCancel);
     return () => {
       d.removeEventListener('cancel', onCancel);
       d.close();
     };
-  }, [onClose]);
+  }, []);
   return (
     <dialog ref={ref} className={`modal${wide ? ' modal-wide' : ''}`} aria-label={title}>
       <header className="modal-head">
         <h2>{title}</h2>
-        <button className="icon-btn" onClick={onClose} aria-label="닫기">
+        <button className="icon-btn" onClick={() => onCloseRef.current()} aria-label="닫기">
           ✕
         </button>
       </header>

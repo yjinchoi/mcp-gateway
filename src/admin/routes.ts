@@ -73,6 +73,7 @@ export function registerAdminRoutes(
     return {
       version: APP_VERSION,
       publicUrl: base,
+      publicUrlConfigured: !!cfg.publicUrl,
       mcpUrlTemplate: `${base}/mcp/{slug}`,
       tunnelUrl: `${base.replace(/^http/, 'ws')}${TUNNEL_PATH}`,
       defaults: {

@@ -128,7 +128,15 @@ function Shell({ ctx, onLogout }: { ctx: AppCtx; onLogout: () => void }) {
           </button>
           <span className="topbar-title">MCP Gateway</span>
         </header>
-        <main className="content">{page}</main>
+        <main className="content">
+          {!ctx.info.publicUrlConfigured && (
+            <div className="alert alert-warn banner" role="status">
+              <b>PUBLIC_URL 이 설정되지 않았습니다.</b> 지금은 요청 주소로 접속 URL을 추측해 <code>{ctx.info.publicUrl}</code> 로 표시합니다. HTTPS 프록시(Tailscale Serve·역방향 프록시) 뒤에서는
+              앱 터널·MCP·파일 중계 URL이 틀릴 수 있으니, 컨테이너 환경 변수에 <code>PUBLIC_URL=https://외부주소</code> 를 넣고 다시 시작하세요.
+            </div>
+          )}
+          {page}
+        </main>
       </div>
     </div>
   );
