@@ -120,6 +120,32 @@ const MIGRATIONS: string[] = [
     value TEXT NOT NULL
   );
   `,
+  // 2: file relay (capability-URL uploads/downloads between agents and apps)
+  `
+  ALTER TABLE servers ADD COLUMN files_require_api_key INTEGER NOT NULL DEFAULT 0;
+
+  CREATE TABLE files (
+    id TEXT PRIMARY KEY,
+    server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+    direction TEXT NOT NULL,          -- download (app -> agent) | upload (agent -> app)
+    name TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    max_bytes INTEGER NOT NULL,
+    cap_hash TEXT NOT NULL UNIQUE,    -- SHA-256 of the agent capability token
+    state TEXT NOT NULL,              -- waiting | uploading | ready | expired | deleted
+    size INTEGER,
+    sha256 TEXT,
+    max_downloads INTEGER NOT NULL,
+    downloads INTEGER NOT NULL DEFAULT 0,
+    connection_id TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    uploaded_at INTEGER,
+    ended_at INTEGER
+  );
+  CREATE INDEX files_server ON files(server_id, state);
+  CREATE INDEX files_expiry ON files(state, expires_at);
+  `,
 ];
 
 export function openDatabase(dataDir: string): DB {

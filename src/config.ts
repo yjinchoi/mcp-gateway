@@ -29,6 +29,15 @@ export interface Config {
   redactKeys: string[];
   logLevel: string;
   webDir: string;
+  files: {
+    enabled: boolean;
+    dir: string;
+    maxBytes: number;
+    defaultTtlSec: number;
+    maxTtlSec: number;
+    serverQuotaBytes: number;
+    globalQuotaBytes: number;
+  };
 }
 
 function int(name: string, def: number, min = 0): number {
@@ -80,5 +89,14 @@ export function loadConfig(): Config {
     redactKeys: list('LOG_REDACT_KEYS'),
     logLevel: process.env.LOG_LEVEL || 'info',
     webDir: path.resolve(process.env.WEB_DIR || './web/dist'),
+    files: {
+      enabled: bool('FILES_ENABLED', true),
+      dir: path.join(path.resolve(process.env.DATA_DIR || './data'), 'files'),
+      maxBytes: int('FILES_MAX_BYTES', 50 * 1024 * 1024, 1),
+      defaultTtlSec: int('FILES_DEFAULT_TTL_SEC', 900, 10),
+      maxTtlSec: int('FILES_MAX_TTL_SEC', 3600, 10),
+      serverQuotaBytes: int('FILES_SERVER_QUOTA_BYTES', 200 * 1024 * 1024, 1),
+      globalQuotaBytes: int('FILES_GLOBAL_QUOTA_BYTES', 1024 * 1024 * 1024, 1),
+    },
   };
 }

@@ -2,8 +2,8 @@
 
 | 항목 | 값 |
 |---|---|
-| 문서 버전 | 1.0 |
-| 대상 Gateway | 0.1.0 이상 |
+| 문서 버전 | 1.1 (파일 중계 추가) |
+| 대상 Gateway | 0.1.0 이상 (파일 중계는 0.2.0 이상) |
 | 터널 프로토콜 | `mcp-gateway.v1` (welcome 프레임의 `protocol: 1`) |
 | MCP 버전 | 2024-11-05, 2025-03-26, 2025-06-18, 2025-11-25 (Agent가 고른 버전이 그대로 앱에 전달됨) |
 | 저장소 | <https://github.com/yjinchoi/mcp-gateway> |
@@ -155,7 +155,9 @@ wss://{gateway-host}/tunnel
   "protocol": 1,
   "connectionId": "mQ6mpKW02K8S",
   "server": { "id": "8c5c…", "slug": "travel-notes", "name": "여행 노트" },
-  "heartbeatSec": 20
+  "heartbeatSec": 20,
+  "features": ["files"],
+  "files": { "maxBytes": 52428800, "maxTtlSec": 3600, "defaultTtlSec": 900 }
 }
 ```
 
@@ -164,6 +166,8 @@ wss://{gateway-host}/tunnel
 | `protocol` | 터널 프로토콜 주 버전. 앱이 모르는 값이면 연결을 닫고 업데이트를 안내하기를 권장합니다 |
 | `connectionId` | 이 연결의 ID. 관리 UI와 로그에 같은 값이 나오므로 진단용으로 기록해 두면 좋습니다 |
 | `server` | 이 토큰이 묶인 서버 |
+| `features` | (0.2.0+) Gateway가 켜 둔 선택 기능 목록. 현재 `"files"`(6절 파일 중계)뿐입니다. 필드가 없거나 비어 있으면 선택 기능이 없는 Gateway입니다 |
+| `files` | (`features` 에 `"files"` 가 있을 때만) 파일 하나의 최대 바이트, 최대·기본 유효 시간(초) |
 
 #### `open`
 
@@ -228,6 +232,15 @@ Agent 세션이 이 연결에서 **시작되거나 재개될 때** 옵니다.
   - JSON-RPC 2.0 형식이 아님
   - 열리지 않은 세션으로 보냄
 
+#### `rpc_result` / `rpc_error`
+
+앱이 보낸 `rpc` 프레임(3.2)에 대한 응답입니다. `id` 는 앱이 보낸 값을 그대로 돌려줍니다.
+
+```json
+{ "type": "rpc_result", "id": "r1", "result": { "fileId": "…", "appUrl": "…", "agentUrl": "…", "expiresAt": 1796019000000 } }
+{ "type": "rpc_error",  "id": "r2", "error": { "code": "quota", "message": "file quota for this server is exhausted" } }
+```
+
 ### 3.2 앱 → Gateway
 
 #### `hello` (선택, 권장)
@@ -282,6 +295,23 @@ Agent 세션이 이 연결에서 **시작되거나 재개될 때** 옵니다.
 - 앱 쪽에서 세션을 끝냅니다. Gateway는 Agent 세션을 종료합니다.
 - Agent는 다음 요청에서 HTTP 404를 받고 새로 `initialize` 합니다.
 - 사용자가 앱에서 “AI 연결 끊기”를 눌렀을 때 등에 씁니다.
+
+#### `rpc` (0.2.0+)
+
+MCP 세션과 무관하게 **Gateway 자체** 에 요청하는 제어 호출입니다. 현재는 파일 중계(6절)용 메서드만 있습니다.
+
+```json
+{ "type": "rpc", "id": "r1", "method": "files.create", "params": { "direction": "download", "name": "trip.kml" } }
+```
+
+| 필드 | 필수 | 설명 |
+|---|---|---|
+| `id` | 필수 | 연결 안에서 유일한 값. 문자열(1~64자) 또는 숫자 |
+| `method` | 필수 | `files.create`, `files.status`, `files.delete` |
+| `params` | 선택 | 메서드별 인자(객체) |
+
+- 응답은 같은 `id` 의 `rpc_result` 또는 `rpc_error` 로 옵니다. 순서는 보장되지 않으므로 `id` 로 짝을 맞추세요.
+- `welcome.features` 에 해당 기능이 없는 Gateway(0.1.x)는 `rpc` 를 모르는 프레임으로 보고 `error` 프레임을 돌려줍니다. 이때 앱은 대체 경로를 써야 합니다.
 
 ---
 
@@ -406,7 +436,204 @@ Agent                            Gateway                                 App
 
 ---
 
-## 6. Agent 접속 규격 (참고)
+## 6. 파일 중계 (0.2.0+)
+
+### 6.1 목적과 흐름
+
+KML·CSV·백업 JSON 같은 파일을 MCP 메시지(base64)에 실으면 Agent의 컨텍스트를 크게 차지하고 크기 한계에도 걸립니다.
+파일 중계는 파일 **바이트를 MCP 밖의 HTTPS로** 주고받게 합니다.
+
+- Gateway가 짧은 시간만 유효한 **1회용 슬롯** 을 만들고, 두 개의 URL을 줍니다.
+  - `appUrl`: 앱용. 앱 토큰으로 인증합니다.
+  - `agentUrl`: Agent용 **능력 URL(capability URL)**. URL 자체가 비밀이며, 아는 사람만 쓸 수 있습니다.
+- MCP 도구는 URL과 메타데이터만 주고받습니다.
+- 슬롯은 만든 앱 토큰의 **서버에 묶입니다**. 다른 서버의 토큰으로는 조회·접근할 수 없습니다.
+- 앱 연결이 끊겨도 슬롯은 유효 시간까지 남습니다.
+
+| 방향 (`direction`) | 뜻 | 바이트를 올리는 쪽 | 받는 쪽 |
+|---|---|---|---|
+| `download` | 앱 → Agent (내보내기) | 앱: `PUT appUrl` | Agent: `GET agentUrl` |
+| `upload` | Agent → 앱 (가져오기) | Agent: `PUT agentUrl` (또는 multipart `POST`) | 앱: `GET appUrl` |
+
+**내보내기 (download)**
+
+```diagram
+Agent                        Gateway                               App
+  | tools/call export_kml       |                                     |
+  |---------------------------->|-- message {tools/call} ------------>|
+  |                             |<- rpc files.create(download) -------|
+  |                             |-- rpc_result {appUrl, agentUrl} --->|
+  |                             |<======= PUT appUrl (bytes) =========|  app token
+  |                             |<- message {result: resource_link} --|
+  |<-- result (agentUrl) -------|                                     |
+  |===== GET agentUrl =========>|  capability URL                     |
+  |<==== bytes =================|                                     |
+```
+
+**가져오기 (upload)**
+
+```diagram
+Agent                        Gateway                               App
+  | tools/call begin_import     |-- message ------------------------->|
+  |                             |<- rpc files.create(upload) ---------|
+  |<-- result (agentUrl) -------|<- message {result: agentUrl} -------|
+  |===== PUT agentUrl =========>|                                     |
+  |<==== 201 {size, sha256} ====|                                     |
+  | tools/call import({fileId}) |-- message ------------------------->|
+  |                             |<- rpc files.status / GET appUrl ====|  app token
+  |                             |<- rpc files.delete -----------------|
+  |<-- result ------------------|<- message {result} -----------------|
+```
+
+### 6.2 기능 확인
+
+- `welcome.features` 에 `"files"` 가 있을 때만 파일 중계를 쓸 수 있습니다.
+- 없으면(파일 중계를 끈 Gateway, 0.1.x) 앱은 작은 파일을 MCP 결과에 base64로 넣는 등 **대체 경로** 를 써야 합니다.
+- 한도는 `welcome.files` 로 알 수 있습니다.
+
+| 항목 | 기본값 | 운영자 설정 |
+|---|---|---|
+| 파일 하나 최대 크기 | 50 MiB | `FILES_MAX_BYTES` |
+| 기본 유효 시간 | 900초 | `FILES_DEFAULT_TTL_SEC` |
+| 최대 유효 시간 | 3600초 | `FILES_MAX_TTL_SEC` |
+| 서버별 총량 | 200 MiB | `FILES_SERVER_QUOTA_BYTES` |
+| Gateway 전체 총량 | 1 GiB | `FILES_GLOBAL_QUOTA_BYTES` |
+
+총량은 슬롯이 채워지기 전에는 `maxBytes` 만큼, 채워진 뒤에는 실제 크기만큼 차지합니다.
+
+### 6.3 제어 메서드
+
+#### `files.create`
+
+| 인자 | 필수 | 설명 |
+|---|---|---|
+| `direction` | 필수 | `"download"` 또는 `"upload"` |
+| `name` | 필수 | 파일 이름. 경로 구분자와 제어 문자는 `_` 로 바뀌고 200자로 잘립니다. 다운로드 응답의 `Content-Disposition` 에 쓰입니다 |
+| `mimeType` | 선택 | 기본 `application/octet-stream`. 다운로드 응답의 `Content-Type` 으로 **고정** 됩니다(6.5의 예외 참고) |
+| `maxBytes` | 선택 | 이 슬롯의 최대 크기. 기본은 Gateway 최대값이고, 그보다 크면 `too_large` 입니다 |
+| `ttlSec` | 선택 | 유효 시간(초). 10 이상 `maxTtlSec` 이하이고, 기본은 `defaultTtlSec` 입니다 |
+| `maxDownloads` | 선택 | `download` 슬롯을 Agent가 받을 수 있는 횟수. 1~100, 기본 3(재시도 대비) |
+
+결과:
+
+```json
+{
+  "fileId": "0b6c2f0e-…",
+  "appUrl": "https://gw.example.com/files/app/0b6c2f0e-…",
+  "agentUrl": "https://gw.example.com/files/Qm9yN2…",
+  "expiresAt": 1796019000000
+}
+```
+
+- `expiresAt` 은 Unix 밀리초입니다.
+- URL은 `PUBLIC_URL` 기준 절대 URL입니다. `PUBLIC_URL` 이 없으면 앱이 터널에 접속한 주소를 기준으로 만듭니다.
+- **`agentUrl` 은 비밀** 입니다. 도구 결과로 Agent에게만 주고, 앱 로그나 분석 도구에 남기지 마세요.
+
+#### `files.status`
+
+인자 `{ fileId }`. 결과:
+
+```json
+{ "state": "ready", "direction": "upload", "name": "backup.json", "mimeType": "application/json",
+  "expiresAt": 1796019000000, "size": 20480, "sha256": "9f86d0…", "uploadedAt": 1796018400000,
+  "downloads": 0, "maxDownloads": 3 }
+```
+
+| `state` | 뜻 |
+|---|---|
+| `waiting` | 아직 바이트가 올라오지 않음(올라오는 중 포함) |
+| `ready` | 업로드 완료. `size`·`sha256`·`uploadedAt` 이 있음 |
+| `expired` | 유효 시간이 지나 삭제됨 |
+| `deleted` | `files.delete` 또는 관리자가 삭제함 |
+
+#### `files.delete`
+
+인자 `{ fileId }`, 결과 `{}`. 바이트를 지우고 두 URL을 즉시 무효로 만듭니다.
+가져오기를 마쳤거나 내보내기가 더 필요 없으면 지우는 것을 권장합니다(SHOULD). 총량을 빨리 돌려받을 수 있습니다.
+
+#### 오류 코드 (`rpc_error.error.code`)
+
+| 코드 | 뜻 |
+|---|---|
+| `invalid` | 인자가 잘못됨 |
+| `too_large` | `maxBytes` 가 Gateway 한도보다 큼 |
+| `quota` | 서버별 또는 전체 총량 초과 |
+| `not_found` | 없는 파일이거나 다른 서버의 파일 |
+| `expired` | (예약) 만료된 파일 |
+| `unsupported` | 모르는 메서드, 또는 파일 중계가 꺼져 있음 |
+
+### 6.4 앱용 HTTP 엔드포인트
+
+모두 `Authorization: Bearer mgw_app_…` 가 필요합니다(터널과 같은 토큰).
+
+| 요청 | 대상 슬롯 | 성공 | 실패 |
+|---|---|---|---|
+| `PUT /files/app/{fileId}` + 원본 바이트 | `download` | `201 {fileId, size, sha256}` + `X-Content-SHA256` | 401 토큰 없음, 404 없음·다른 서버·만료, 409 이미 올림 또는 방향이 다름, 413 크기 초과 |
+| `GET /files/app/{fileId}` | `upload` | `200` + 바이트, `X-Content-SHA256` | 401, 404, 409 아직 Agent가 올리지 않음(`not_ready`) 또는 방향이 다름 |
+
+- 앱이 `upload` 슬롯을 읽는 것은 Agent의 다운로드 횟수에 포함되지 않습니다.
+- 본문은 그대로의 바이트(raw)입니다. `Content-Type` 은 무시하며, 슬롯의 `mimeType` 이 기준입니다.
+
+### 6.5 Agent용 HTTP 엔드포인트 (능력 URL)
+
+| 요청 | 대상 슬롯 | 성공 |
+|---|---|---|
+| `GET {agentUrl}` | `download` | `200` + 바이트 |
+| `PUT {agentUrl}` + 원본 바이트 | `upload` | `201 {fileId, size, sha256}` |
+| `POST {agentUrl}` (multipart/form-data, 필드 이름 `file`) | `upload` | `201 {fileId, size, sha256}` |
+
+- **인증**: 기본은 URL만으로 충분합니다(curl·WebFetch 호환). 토큰은 192비트 난수입니다.
+  - 관리 UI의 서버 설정 「파일 중계 URL에도 Agent API 키 요구」를 켜면 그 서버의 Agent API 키를 `Authorization: Bearer mgw_key_…` 로 함께 보내야 하고, 없으면 401입니다.
+- **다운로드 응답 헤더**:
+  - `Content-Type`: 슬롯의 `mimeType`. 단 `text/html`, `image/svg+xml`, `*/javascript`, `*/xml` 등 브라우저가 실행할 수 있는 형식은 `application/octet-stream` 으로 바꿉니다.
+  - `Content-Disposition: attachment; filename="…"; filename*=UTF-8''…`
+  - `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`, `Content-Security-Policy: default-src 'none'; sandbox`, `X-Content-SHA256`
+- **업로드**: 같은 슬롯에 두 번째 업로드는 `409` 입니다. 크기 초과는 `413` 이며, 이때 슬롯은 다시 업로드할 수 있는 상태로 남습니다.
+- **404**: 없는 토큰, 만료, 다운로드 횟수 초과, 아직 업로드되지 않은 다운로드 슬롯, 방향이 다른 요청은 **모두 같은 404** 입니다(열거 방지). 없거나 만료된 토큰으로 같은 IP에서 분당 60회를 넘게 요청하면, 잠시 그 IP의 요청을 모두 404로 막습니다.
+
+Agent 예:
+
+```bash
+curl -fSL -o trip.kml 'https://gw.example.com/files/Qm9yN2…'                    # 내보내기 받기
+curl -fS -T backup.json 'https://gw.example.com/files/Zx81kQ…'                   # 가져오기 올리기 (PUT)
+curl -fS -F 'file=@places.csv' 'https://gw.example.com/files/Zx81kQ…'            # 가져오기 올리기 (multipart)
+```
+
+### 6.6 MCP 도구 결과에 담는 방법 (권장)
+
+내보내기 도구의 결과 예:
+
+```json
+{
+  "content": [
+    { "type": "resource_link", "uri": "https://gw.example.com/files/Qm9yN2…", "name": "trip.kml",
+      "mimeType": "application/vnd.google-earth.kml+xml", "size": 18234 },
+    { "type": "text", "text": "파일을 받으려면: curl -fSL -o trip.kml 'https://gw.example.com/files/Qm9yN2…' (15분 후 만료, 3회까지)" }
+  ]
+}
+```
+
+가져오기는 두 도구로 나누는 방식을 권장합니다.
+
+1. `begin_upload({name, mimeType, size})` 가 `files.create(upload)` 를 부르고 `agentUrl`, `fileId`, 만료 시각, curl 예시를 돌려줍니다.
+2. Agent가 업로드한 뒤 `import_xxx({fileId})` 를 부르면, 앱은 다음 순서로 처리합니다.
+   - `files.status` 로 `ready` 와 크기를 확인합니다.
+   - `GET appUrl` 로 받습니다.
+   - `sha256` 을 검증하고 처리합니다.
+   - `files.delete` 로 슬롯을 지웁니다.
+
+`resource_link` 는 MCP 2025-06-18 이상의 콘텐츠 형식입니다. 그 이전 버전을 쓰는 Agent를 위해 텍스트에도 URL을 함께 넣으세요.
+
+### 6.7 보안·운영 메모
+
+- **받은 파일은 신뢰할 수 없는 입력** 입니다. 앱은 형식과 크기를 검증하고, 압축 파일(KMZ 등)은 풀린 크기와 항목 수를 제한하세요(zip bomb).
+- **Gateway가 남기는 기록**:
+  - 바이트는 `DATA_DIR/files` 에 슬롯이 끝날 때까지만 둡니다.
+  - 로그와 이벤트(`file.created`, `file.uploaded`, `file.downloaded`, `file.expired`, `file.deleted`)에는 이름·크기·SHA-256 등 메타데이터만 남깁니다.
+- **관리 UI**: 서버 상세의 「파일 중계」 탭에서 진행 중인 슬롯을 보고 지울 수 있습니다.
+- **Caddy 등 리버스 프록시**: `/files/*` 경로를 Gateway로 넘겨야 합니다. 저장소의 `deploy/Caddyfile` 에 반영되어 있습니다.
+
+## 7. Agent 접속 규격 (참고)
 
 Agent(MCP 클라이언트) 쪽은 표준 **MCP Streamable HTTP** 이므로, 공식 SDK나 MCP를 지원하는 Agent라면 설정만 하면 됩니다.
 
@@ -437,9 +664,9 @@ HTTP 응답 코드:
 
 ---
 
-## 7. 앱 구현 가이드
+## 8. 앱 구현 가이드
 
-### 7.1 클라이언트 상태 기계
+### 8.1 클라이언트 상태 기계
 
 ```diagram
           start()
@@ -457,7 +684,7 @@ HTTP 응답 코드:
 - 30초 이상 연결이 유지됐다면 백오프를 1초로 되돌립니다.
 - HTTP 403이나 close 4403이면 최대 간격을 씁니다.
 
-### 7.2 수신 처리 의사코드
+### 8.2 수신 처리 의사코드
 
 ```text
 on frame(f):
@@ -486,7 +713,7 @@ on socket closed: 모든 세션의 inflight 취소, sessions 비우기, 재접�
 
 `key(id)` 는 타입을 구분해야 합니다. 예: 숫자 3은 `"n:3"`, 문자열 `"3"` 은 `"s:3"`.
 
-### 7.3 Swift (URLSessionWebSocketTask) 핵심 코드
+### 8.3 Swift (URLSessionWebSocketTask) 핵심 코드
 
 ```swift
 var request = URLRequest(url: URL(string: "wss://gw.example.com/tunnel")!)
@@ -502,7 +729,7 @@ func receiveLoop() async {
             guard case .string(let text) = try await ws.receive(),
                   let frame = try JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any],
                   let type = frame["type"] as? String else { continue }
-            await handle(type: type, frame: frame)          // 7.2 의사코드
+            await handle(type: type, frame: frame)          // 8.2 의사코드
         }
     } catch {
         // 끊김: ws.closeCode / (ws.response as? HTTPURLResponse)?.statusCode 로 401·4401 판별 후 재접속 예약
@@ -518,7 +745,7 @@ func send(_ frame: [String: Any]) async throws {
 `JSONSerialization` 은 JSON 정수를 `NSNumber` 로 읽습니다. 응답에 그 `id` 객체를 그대로 다시 넣으면 타입이 보존됩니다.
 `Codable` 로 바꿀 때는 정수와 실수를 구분하세요(참고 구현 `sdk/swift/Sources/MCPGatewayKit/JSONValue.swift`).
 
-### 7.4 React Native / TypeScript 핵심 코드
+### 8.4 React Native / TypeScript 핵심 코드
 
 ```ts
 type Frame = { type: string; [k: string]: unknown };
@@ -533,7 +760,7 @@ function connect(url: string, token: string, onFrame: (f: Frame) => void) {
   };
   ws.onclose = (e: CloseEvent) => {
     if (e.code === 4401) return stopWithUnauthorized();   // 토큰 폐기: 재접속 금지
-    scheduleReconnect();                                  // 7.1 백오프
+    scheduleReconnect();                                  // 8.1 백오프
   };
   return {
     send: (f: Frame) => ws.readyState === 1 && ws.send(JSON.stringify(f)),
@@ -552,7 +779,7 @@ RN의 WebSocket은 핸드셰이크 HTTP 상태(401 등)를 직접 알려 주지 
 - `onclose` 가 `welcome` 없이 바로 오면 인증 실패 가능성이 높습니다.
 - 이런 실패가 계속되면 백오프를 최대로 늘리고, 사용자에게 토큰 확인을 안내하세요.
 
-### 7.5 iOS 앱 생명주기 가이드
+### 8.5 iOS 앱 생명주기 가이드
 
 - iOS는 앱이 백그라운드로 가면 곧 소켓을 끊고 앱을 일시 중지합니다. **앱이 화면에 떠 있는 동안에만** 터널이 유지된다고 보고 설계하세요.
   - scene이 `active` 가 되면 `start`, `background` 로 가면 `stop` 합니다.
@@ -562,7 +789,7 @@ RN의 WebSocket은 핸드셰이크 HTTP 상태(401 등)를 직접 알려 주지 
 - 앱이 꺼져 있거나 백그라운드에 있으면 Agent는 `-32010` 을 받습니다. 앱 UI에 “AI 연결 중에는 앱을 켜 두세요” 같은 안내를 두세요.
 - 연결 상태(연결됨, 재접속 중, 토큰 오류)를 앱 UI에 보여 주면 사용자가 문제를 스스로 해결하기 쉽습니다.
 
-### 7.6 보안 요구사항 (앱)
+### 8.6 보안 요구사항 (앱)
 
 1. **토큰 저장** — 앱 토큰은 Keychain(Android는 Keystore 기반 암호화 저장소)에 저장해야 합니다(MUST). 소스 코드, 번들, UserDefaults, 로그에 두지 마세요.
 2. **토큰 입력** — 사용자가 직접 운영하는 Gateway URL과 토큰을 앱 설정 화면에서 입력받는 구조를 권장합니다. QR 코드나 붙여 넣기를 쓰면 편합니다.
@@ -576,7 +803,7 @@ RN의 WebSocket은 핸드셰이크 HTTP 상태(401 등)를 직접 알려 주지 
    - 민감한 앱이라면 관리 UI에서 서버의 “본문 기록”을 끄도록 안내하세요.
 6. **TLS** — `wss://` 만 사용하세요. 인증서 고정(pinning)은 선택입니다.
 
-### 7.7 구현 점검표
+### 8.7 구현 점검표
 
 - [ ] `Authorization: Bearer` 헤더로 연결하고 토큰을 URL에 넣지 않는다
 - [ ] `welcome` 을 받은 뒤 `hello` 를 보낸다
@@ -592,12 +819,15 @@ RN의 WebSocket은 핸드셰이크 HTTP 상태(401 등)를 직접 알려 주지 
 - [ ] 25초 안팎으로 ping을 보내 죽은 연결을 감지한다
 - [ ] 토큰을 Keychain에 저장한다
 - [ ] 위험한 도구에 사용자 확인 또는 annotations를 적용한다
+- [ ] (파일 중계) `welcome.features` 로 지원 여부를 확인하고, 없으면 대체 경로를 쓴다
+- [ ] (파일 중계) `rpc` 응답을 `id` 로 짝맞추고, `agentUrl` 을 로그에 남기지 않는다
+- [ ] (파일 중계) 받은 파일의 `sha256`·크기·형식을 검증하고, 다 쓴 슬롯을 `files.delete` 한다
 
 ---
 
-## 8. 시험 방법
+## 9. 시험 방법
 
-### 8.1 로컬 Gateway 실행
+### 9.1 로컬 Gateway 실행
 
 ```bash
 git clone https://github.com/yjinchoi/mcp-gateway && cd mcp-gateway
@@ -605,7 +835,7 @@ ADMIN_PASSWORD='change-me-please' docker compose -f docker-compose.local.yml up 
 # 관리 UI http://localhost:8081 → 서버 추가 → 앱 토큰 발급 → API 키 발급
 ```
 
-### 8.2 앱 없이 Agent 쪽 확인
+### 9.2 앱 없이 Agent 쪽 확인
 
 ```bash
 npx tsx tools/fake-app.ts ws://localhost:8080 mgw_app_…      # 가짜 앱(도구: echo, slow, progress, ask, fail)
@@ -615,7 +845,7 @@ curl -sS http://localhost:8080/mcp/<slug> \
   -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"curl","version":"1"}}}'
 ```
 
-### 8.3 앱 구현 확인 시나리오
+### 9.3 앱 구현 확인 시나리오
 
 | # | 시나리오 | 기대 결과 |
 |---|---|---|
@@ -626,10 +856,13 @@ curl -sS http://localhost:8080/mcp/<slug> \
 | 5 | 관리 UI에서 앱 토큰 폐기 | 앱이 close 4401을 받고 재접속하지 않으며 토큰 오류를 표시 |
 | 6 | 응답 시간 한도보다 오래 걸리는 도구 | Agent는 `-32011`, 앱은 `notifications/cancelled` 수신 |
 | 7 | 서로 다른 Agent 두 개가 동시에 같은 `id` 로 요청 | 두 세션 모두 올바른 결과 |
+| 8 | 내보내기 도구 → Agent가 `agentUrl` 을 curl로 받음 | 같은 바이트, `X-Content-SHA256` 일치, 「파일 중계」 탭에 다운로드 횟수 증가 |
+| 9 | 가져오기: `begin_upload` → curl `-T` 업로드 → `import({fileId})` | 앱이 `GET appUrl` 로 받아 처리하고 슬롯을 지움 |
+| 10 | 유효 시간이 지난 `agentUrl` 로 요청 | 404 |
 
 ---
 
-## 9. 버전 관리
+## 10. 버전 관리
 
 - 터널 프로토콜의 **하위 호환 변경**(새 프레임 `type`, 새 선택 필드)은 `protocol` 값을 올리지 않습니다. 그래서 2.4의 “모르는 것은 무시” 규칙이 중요합니다.
 - 호환되지 않는 변경은 `protocol` 을 올리고 서브프로토콜 이름(`mcp-gateway.v2`)을 바꿉니다. Gateway는 일정 기간 이전 버전을 함께 지원합니다.
@@ -647,7 +880,19 @@ curl -sS http://localhost:8080/mcp/<slug> \
       "properties": { "type": { "const": "welcome" }, "protocol": { "type": "integer" }, "connectionId": { "type": "string" },
         "server": { "type": "object", "required": ["id", "slug", "name"],
           "properties": { "id": { "type": "string" }, "slug": { "type": "string" }, "name": { "type": "string" } } },
-        "heartbeatSec": { "type": "integer" } } },
+        "heartbeatSec": { "type": "integer" },
+        "features": { "type": "array", "items": { "type": "string" } },
+        "files": { "type": "object", "properties": { "maxBytes": { "type": "integer" },
+          "maxTtlSec": { "type": "integer" }, "defaultTtlSec": { "type": "integer" } } } } },
+    { "title": "rpc (A→G)", "type": "object", "required": ["type", "id", "method"],
+      "properties": { "type": { "const": "rpc" }, "id": { "type": ["string", "number"] },
+        "method": { "type": "string", "maxLength": 100 }, "params": { "type": "object" } } },
+    { "title": "rpc_result (G→A)", "type": "object", "required": ["type", "id", "result"],
+      "properties": { "type": { "const": "rpc_result" }, "id": { "type": ["string", "number"] }, "result": {} } },
+    { "title": "rpc_error (G→A)", "type": "object", "required": ["type", "id", "error"],
+      "properties": { "type": { "const": "rpc_error" }, "id": { "type": ["string", "number"] },
+        "error": { "type": "object", "required": ["code", "message"],
+          "properties": { "code": { "type": "string" }, "message": { "type": "string" } } } } },
     { "title": "open (G→A)", "type": "object", "required": ["type", "session", "agent"],
       "properties": { "type": { "const": "open" }, "session": { "$ref": "#/$defs/session" },
         "agent": { "type": "object", "properties": { "label": { "type": "string" } } } } },

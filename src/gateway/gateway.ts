@@ -6,6 +6,7 @@ import type { AgentSession } from './agentSession.js';
 import type { DeviceConnection, DeviceConnectionHandlers } from './deviceConnection.js';
 import type { JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, RpcId } from './protocol.js';
 import { isErrorResponse } from './protocol.js';
+import { FileRelay, RpcError } from '../files/fileRelay.js';
 
 /** Central registry of app tunnels and agent sessions, plus logging helpers. */
 export class Gateway implements DeviceConnectionHandlers {
@@ -17,6 +18,7 @@ export class Gateway implements DeviceConnectionHandlers {
   private readonly redact: (v: unknown) => unknown;
   private readonly buckets = new Map<string, { tokens: number; at: number }>();
   private reaper: NodeJS.Timeout;
+  readonly files: FileRelay;
 
   constructor(
     readonly config: Config,
@@ -25,6 +27,7 @@ export class Gateway implements DeviceConnectionHandlers {
     readonly bus: LiveBus,
   ) {
     this.redact = createRedactor(config.redactKeys);
+    this.files = new FileRelay(store.db, config, (type, serverId, message, data) => this.logEvent('info', type, serverId, message, data));
     this.reaper = setInterval(() => this.reapIdleSessions(), 60_000);
     this.reaper.unref();
   }
@@ -57,6 +60,8 @@ export class Gateway implements DeviceConnectionHandlers {
       connectionId: conn.id,
       server: { id: conn.serverId, slug: server?.slug ?? '', name: server?.name ?? '' },
       heartbeatSec: 20,
+      features: this.files.enabled ? ['files'] : [],
+      ...(this.files.enabled ? { files: this.files.welcomeInfo() } : {}),
     });
     this.logEvent('info', 'app.connected', conn.serverId, `App connected (${conn.tokenLabel}) from ${conn.ip}`, {
       connectionId: conn.id,
@@ -137,6 +142,16 @@ export class Gateway implements DeviceConnectionHandlers {
   onProtocolError(conn: DeviceConnection, message: string): void {
     conn.send({ type: 'error', code: 'protocol_error', message });
     this.logEvent('warn', 'app.protocol_error', conn.serverId, `Tunnel protocol error: ${message}`, { connectionId: conn.id });
+  }
+
+  onRpc(conn: DeviceConnection, id: string | number, method: string, params: Record<string, unknown>): void {
+    try {
+      const result = this.files.handleRpc(conn.serverId, conn.id, conn.baseUrl, method, params);
+      conn.send({ type: 'rpc_result', id, result });
+    } catch (e) {
+      const err = e instanceof RpcError ? { code: e.code, message: e.message } : { code: 'invalid', message: 'internal error' };
+      conn.send({ type: 'rpc_error', id, error: err });
+    }
   }
 
   // ------------------------------------------------------------------ sessions
@@ -309,6 +324,7 @@ export class Gateway implements DeviceConnectionHandlers {
 
   async shutdown(): Promise<void> {
     clearInterval(this.reaper);
+    this.files.stop();
     for (const s of this.listSessions()) await s.transport.close().catch(() => undefined);
     for (const c of this.listConnections()) c.close(1001, 'gateway shutting down');
   }

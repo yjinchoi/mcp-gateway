@@ -10,6 +10,7 @@ import { Store } from './store.js';
 import { LiveBus, LogWriter } from './logging.js';
 import { Gateway } from './gateway/gateway.js';
 import { registerMcpEndpoint } from './gateway/mcpHttp.js';
+import { registerFileRoutes } from './files/routes.js';
 import { attachTunnel } from './gateway/tunnel.js';
 import { AdminAuth } from './admin/auth.js';
 import { registerAdminRoutes } from './admin/routes.js';
@@ -48,9 +49,9 @@ function securityHeaders(app: FastifyInstance, cfg: Config): void {
     reply.header('cross-origin-opener-policy', 'same-origin');
     reply.header('cross-origin-resource-policy', 'same-origin');
     reply.header('permissions-policy', 'camera=(), microphone=(), geolocation=(), payment=()');
-    reply.header('content-security-policy', CSP);
+    if (!reply.hasHeader('content-security-policy')) reply.header('content-security-policy', CSP);
     if (cfg.cookieSecure) reply.header('strict-transport-security', 'max-age=31536000; includeSubDomains');
-    if (req.url.startsWith('/api/') || req.url.startsWith('/mcp/')) reply.header('cache-control', 'no-store');
+    if (req.url.startsWith('/api/') || req.url.startsWith('/mcp/') || req.url.startsWith('/files/')) reply.header('cache-control', 'no-store');
     return payload;
   });
 }
@@ -117,6 +118,7 @@ export async function createRuntime(cfg: Config, db: DB): Promise<Runtime> {
   securityHeaders(publicApp, cfg);
   publicApp.get('/healthz', async () => ({ ok: true }));
   registerMcpEndpoint(publicApp, gw);
+  await registerFileRoutes(publicApp, gw);
 
   let adminApp: FastifyInstance | null = null;
   if (cfg.adminPort) {

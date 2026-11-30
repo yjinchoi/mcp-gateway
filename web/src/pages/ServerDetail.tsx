@@ -1,11 +1,11 @@
 import { useState } from 'react';
-import { type AppToken, type Server, del, get, patch, post } from '../api';
+import { type AppToken, type FilesInfo, type Server, del, get, patch, post } from '../api';
 import type { AppCtx } from '../App';
 import { useLive } from '../live';
 import { Link, useRouter } from '../router';
 import { Badge, Button, Card, Confirm, CopyField, Empty, ErrorText, Field, Modal, OnlineDot, Toggle } from '../components/ui';
 import { MetricsPanel } from './Dashboard';
-import { fmtAgo, fmtTime, useLoad } from '../util';
+import { fmtAgo, fmtBytes, fmtTime, useInterval, useLoad } from '../util';
 
 type Detail = Server & { tokens: AppToken[] };
 
@@ -33,7 +33,7 @@ export function ServerDetailPage({ ctx, id }: { ctx: AppCtx; id: string }) {
   const live = useLive();
   const { navigate, query } = useRouter();
   const d = useLoad(() => get<Detail>(`/api/servers/${id}`), [id]);
-  const [tab, setTab] = useState<'overview' | 'tokens' | 'tools' | 'settings' | 'metrics'>(query.get('new') ? 'tokens' : 'overview');
+  const [tab, setTab] = useState<'overview' | 'tokens' | 'tools' | 'files' | 'settings' | 'metrics'>(query.get('new') ? 'tokens' : 'overview');
   const [newToken, setNewToken] = useState<AppToken | null>(null);
   const [tokenLabel, setTokenLabel] = useState<string | null>(null);
   const [confirm, setConfirm] = useState<null | { title: string; message: string; label: string; run: () => Promise<void> }>(null);
@@ -61,6 +61,7 @@ export function ServerDetailPage({ ctx, id }: { ctx: AppCtx; id: string }) {
             ['overview', '개요'],
             ['tokens', `앱 토큰 (${s.tokens.filter((t) => !t.revokedAt).length})`],
             ['tools', `도구 (${s.tools?.length ?? 0})`],
+            ['files', '파일 중계'],
             ['metrics', '지표'],
             ['settings', '설정'],
           ] as const
@@ -292,6 +293,8 @@ export function ServerDetailPage({ ctx, id }: { ctx: AppCtx; id: string }) {
         </Card>
       )}
 
+      {tab === 'files' && <FilesPanel serverId={s.id} />}
+
       {tab === 'metrics' && <MetricsPanel serverId={s.id} />}
 
       {tab === 'settings' && (
@@ -380,6 +383,7 @@ function SettingsForm({ server, ctx, onSaved, onDelete }: { server: Server; ctx:
     requestTimeoutSec: server.requestTimeoutMs == null ? '' : String(server.requestTimeoutMs / 1000),
     waitForDeviceSec: server.waitForDeviceMs == null ? '' : String(server.waitForDeviceMs / 1000),
     logPayloads: server.logPayloads,
+    filesRequireApiKey: server.filesRequireApiKey,
     maxLoggedKb: String(Math.round(server.maxLoggedPayloadBytes / 1024)),
   });
   const [err, setErr] = useState<string | null>(null);
@@ -406,6 +410,7 @@ function SettingsForm({ server, ctx, onSaved, onDelete }: { server: Server; ctx:
                 requestTimeoutMs: f.requestTimeoutSec === '' ? null : Math.round(Number(f.requestTimeoutSec) * 1000),
                 waitForDeviceMs: f.waitForDeviceSec === '' ? null : Math.round(Number(f.waitForDeviceSec) * 1000),
                 logPayloads: f.logPayloads,
+                filesRequireApiKey: f.filesRequireApiKey,
                 maxLoggedPayloadBytes: Math.round(Number(f.maxLoggedKb) * 1024),
               });
               setSaved(true);
@@ -439,6 +444,11 @@ function SettingsForm({ server, ctx, onSaved, onDelete }: { server: Server; ctx:
             onChange={(v) => set('logPayloads', v)}
             label="요청·응답 본문 기록 (끄면 메서드·상태·시간만 기록. 개인정보를 다루는 앱이면 끄는 것을 권장)"
           />
+          <Toggle
+            checked={f.filesRequireApiKey}
+            onChange={(v) => set('filesRequireApiKey', v)}
+            label="파일 중계 URL에도 Agent API 키 요구 (끄면 URL만 알면 받을 수 있음 — curl·WebFetch 호환)"
+          />
           <ErrorText error={err} />
           <div className="form-actions">
             {saved && <span className="muted">저장했습니다.</span>}
@@ -457,5 +467,80 @@ function SettingsForm({ server, ctx, onSaved, onDelete }: { server: Server; ctx:
         </div>
       </Card>
     </>
+  );
+}
+
+const FILE_STATE: Record<string, string> = { waiting: '업로드 대기', uploading: '업로드 중', ready: '준비됨', expired: '만료', deleted: '삭제됨' };
+
+function FilesPanel({ serverId }: { serverId: string }) {
+  const d = useLoad(() => get<FilesInfo>(`/api/servers/${serverId}/files`), [serverId]);
+  useInterval(() => void d.reload(), 10_000);
+  const [removing, setRemoving] = useState<string | null>(null);
+  if (d.error) return <ErrorText error={d.error} />;
+  if (!d.data) return null;
+  if (!d.data.enabled) return <Card><Empty>이 Gateway에서는 파일 중계가 꺼져 있습니다 (FILES_ENABLED=false).</Empty></Card>;
+  const l = d.data.limits!;
+  const used = d.data.items.reduce((a, f) => a + (f.state === 'ready' ? (f.size ?? 0) : f.maxBytes), 0);
+  return (
+    <Card title="진행 중인 파일">
+      <p className="muted small">
+        앱이 만든 1회용 업로드·다운로드 슬롯입니다. 파일당 최대 {fmtBytes(l.maxBytes)}, 기본 {Math.round(l.defaultTtlSec / 60)}분 후 만료(최대{' '}
+        {Math.round(l.maxTtlSec / 60)}분). 이 서버 사용량 {fmtBytes(used)} / {fmtBytes(l.serverQuotaBytes)}.
+      </p>
+      {d.data.items.length ? (
+        <div className="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>이름</th>
+                <th>방향</th>
+                <th>상태</th>
+                <th className="num">크기</th>
+                <th className="num">다운로드</th>
+                <th>만료</th>
+                <th />
+              </tr>
+            </thead>
+            <tbody>
+              {d.data.items.map((f) => (
+                <tr key={f.id}>
+                  <td>
+                    {f.name}
+                    <div className="muted small">{f.mimeType}</div>
+                  </td>
+                  <td className="small">{f.direction === 'download' ? '앱 → Agent' : 'Agent → 앱'}</td>
+                  <td>
+                    <Badge tone={f.state === 'ready' ? 'ok' : 'muted'}>{FILE_STATE[f.state] ?? f.state}</Badge>
+                  </td>
+                  <td className="num">{f.size != null ? fmtBytes(f.size) : `≤ ${fmtBytes(f.maxBytes)}`}</td>
+                  <td className="num">{f.direction === 'download' ? `${f.downloads} / ${f.maxDownloads}` : '—'}</td>
+                  <td>{fmtTime(f.expiresAt)}</td>
+                  <td>
+                    <Button small variant="ghost" onClick={() => setRemoving(f.id)}>
+                      삭제
+                    </Button>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      ) : (
+        <Empty>진행 중인 파일이 없습니다.</Empty>
+      )}
+      {removing && (
+        <Confirm
+          title="파일 삭제"
+          message="이 파일과 업로드·다운로드 URL을 바로 무효로 만듭니다."
+          confirmLabel="삭제"
+          danger
+          onConfirm={async () => {
+            await del(`/api/servers/${serverId}/files/${removing}`);
+            void d.reload();
+          }}
+          onClose={() => setRemoving(null)}
+        />
+      )}
+    </Card>
   );
 }

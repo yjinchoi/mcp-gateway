@@ -16,6 +16,7 @@
  *   { type: "hello",   app?: { name, version, bundleId }, device?: { model, system } }   (optional, informative)
  *   { type: "message", session, message, relatedRequestId? }
  *   { type: "close",   session }
+ *   { type: "rpc", id, method, params }            gateway control calls (e.g. files.create) → rpc_result / rpc_error
  */
 import { z } from 'zod';
 
@@ -95,11 +96,27 @@ export const AppFrameSchema = z.discriminatedUnion('type', [
     relatedRequestId: z.union([z.string(), z.number()]).optional(),
   }),
   z.object({ type: z.literal('close'), session: sessionId }),
+  z.object({
+    type: z.literal('rpc'),
+    id: z.union([z.string().min(1).max(64), z.number()]),
+    method: z.string().min(1).max(100),
+    params: z.record(z.string(), z.unknown()).optional(),
+  }),
 ]);
 export type AppFrame = z.infer<typeof AppFrameSchema>;
 
 export type GatewayFrame =
-  | { type: 'welcome'; protocol: number; connectionId: string; server: { id: string; slug: string; name: string }; heartbeatSec: number }
+  | {
+      type: 'welcome';
+      protocol: number;
+      connectionId: string;
+      server: { id: string; slug: string; name: string };
+      heartbeatSec: number;
+      features: string[];
+      files?: { maxBytes: number; maxTtlSec: number; defaultTtlSec: number };
+    }
+  | { type: 'rpc_result'; id: string | number; result: unknown }
+  | { type: 'rpc_error'; id: string | number; error: { code: string; message: string } }
   | { type: 'open'; session: string; agent: { label: string } }
   | { type: 'message'; session: string; message: JsonRpcMessage }
   | { type: 'close'; session: string; reason: string }

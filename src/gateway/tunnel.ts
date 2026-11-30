@@ -4,7 +4,7 @@ import { WebSocketServer } from 'ws';
 import type { Gateway } from './gateway.js';
 import { DeviceConnection } from './deviceConnection.js';
 import { TUNNEL_SUBPROTOCOL } from './protocol.js';
-import { bearerToken, FailureLimiter } from '../lib/http.js';
+import { bearerToken, FailureLimiter, publicBaseUrl } from '../lib/http.js';
 
 export const TUNNEL_PATH = '/tunnel';
 
@@ -45,7 +45,9 @@ export function attachTunnel(server: Server, gw: Gateway, resolveIp: (req: Incom
 
     wss.handleUpgrade(req, socket, head, (ws) => {
       gw.store.touchAppToken(auth.token.id, ip);
-      const conn = new DeviceConnection(ws, auth.server.id, auth.token.id, auth.token.label, ip, gw, 20_000);
+      const proto = (req.socket as { encrypted?: boolean }).encrypted ? 'https' : 'http';
+      const baseUrl = publicBaseUrl(gw.config, { headers: req.headers, protocol: proto });
+      const conn = new DeviceConnection(ws, auth.server.id, auth.token.id, auth.token.label, ip, baseUrl, gw, 20_000);
       gw.addConnection(conn);
     });
   });

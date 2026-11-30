@@ -65,6 +65,7 @@ export interface Server {
   waitForDeviceMs: number | null;
   logPayloads: boolean;
   maxLoggedPayloadBytes: number;
+  filesRequireApiKey: boolean;
   serverInfo: { name?: string; version?: string } | null;
   capabilities: Record<string, unknown> | null;
   tools?: { name: string; title?: string; description?: string; inputSchema?: unknown }[] | null;
@@ -175,4 +176,25 @@ export interface Info {
   mcpUrlTemplate: string;
   tunnelUrl: string;
   defaults: { requestTimeoutMs: number; waitForDeviceMs: number; rateLimitPerMin: number; logRetentionDays: number };
+}
+export interface RelayedFile {
+  id: string;
+  serverId: string;
+  direction: 'download' | 'upload';
+  name: string;
+  mimeType: string;
+  maxBytes: number;
+  state: 'waiting' | 'uploading' | 'ready' | 'expired' | 'deleted';
+  size: number | null;
+  sha256: string | null;
+  maxDownloads: number;
+  downloads: number;
+  createdAt: number;
+  expiresAt: number;
+  uploadedAt: number | null;
+}
+export interface FilesInfo {
+  enabled: boolean;
+  limits: { maxBytes: number; maxTtlSec: number; defaultTtlSec: number; serverQuotaBytes: number } | null;
+  items: RelayedFile[];
 }

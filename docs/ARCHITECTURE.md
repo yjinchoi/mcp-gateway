@@ -34,6 +34,9 @@ src/
     mcpHttp.ts          /mcp/:slug  Agent 인증·범위·속도 제한·세션 라우팅
     agentSession.ts     Agent 세션 하나: 중계, 시간 한도, 취소, 재개
     gateway.ts          연결·세션 레지스트리, 로깅, 상태 스냅샷
+  files/
+    fileRelay.ts        파일 중계 슬롯(생성·상태·삭제, 스트리밍 저장, SHA-256, 만료·총량)
+    routes.ts           /files/app/:id (앱 토큰), /files/:cap (능력 URL) HTTP 엔드포인트
   admin/
     auth.ts             로그인, 세션 쿠키, CSRF, 비밀번호 정책
     routes.ts           관리 REST API, 지표, 로그 조회·내보내기, SSE

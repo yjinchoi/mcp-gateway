@@ -35,3 +35,15 @@ export class FailureLimiter {
     for (const k of [...this.hits.keys()]) this.recent(k);
   }
 }
+
+/** External base URL of the gateway (PUBLIC_URL, else derived from the request). No trailing slash. */
+export function publicBaseUrl(
+  cfg: { publicUrl: string | null; trustProxy: boolean },
+  req: { headers: Record<string, string | string[] | undefined>; protocol: string },
+): string {
+  if (cfg.publicUrl) return cfg.publicUrl;
+  const first = (v: string | string[] | undefined) => (Array.isArray(v) ? v[0] : v)?.split(',')[0]?.trim();
+  const proto = (cfg.trustProxy && first(req.headers['x-forwarded-proto'])) || req.protocol;
+  const host = (cfg.trustProxy && first(req.headers['x-forwarded-host'])) || first(req.headers.host) || 'localhost';
+  return `${proto}://${host}`;
+}

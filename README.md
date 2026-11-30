@@ -17,6 +17,7 @@ Gateway는 Agent의 요청을 터널로 앱에 넘기고 앱의 응답을 Agent�
 
 - **여러 MCP 서버** — 앱(또는 앱의 기능)마다 서버를 등록하고 각각 `/mcp/{slug}` 로 노출합니다.
 - **투명한 MCP 중계** — 요청, 응답, 알림을 모두 양방향으로 그대로 전달합니다. progress 알림, 취소, 앱→Agent 요청(sampling·elicitation 등)도 포함합니다.
+- **파일 중계** — KML·CSV·백업 같은 파일을 MCP 메시지에 싣지 않고, 1회용 URL로 앱과 Agent가 HTTPS로 직접 주고받습니다(만료·횟수·용량 제한, 서버별 격리).
 - **세션 유지** — 앱이 백그라운드로 가거나 네트워크가 바뀌어 터널이 끊겨도 Agent 세션은 살아 있습니다. 앱이 다시 접속하면 Gateway가 `initialize` 를 재생해 세션을 이어 줍니다.
 - **앱 재접속 대기** — 앱이 잠시 끊긴 사이 요청이 오면 바로 실패시키지 않고 설정한 시간(기본 10초)만큼 재접속을 기다립니다.
 - **시간 한도와 취소** — 앱이 응답하지 않으면 Agent에 오류를 돌려주고, 앱에는 `notifications/cancelled` 를 보냅니다.
@@ -93,7 +94,7 @@ docker compose up -d
 
 업데이트는 `docker compose pull && docker compose up -d` 로 합니다. 데이터는 볼륨에 남습니다.
 
-- 인터넷에는 `/mcp/*`, `/tunnel`, `/healthz` 만 공개됩니다(Caddy에서 나머지는 404).
+- 인터넷에는 `/mcp/*`, `/tunnel`, `/files/*`, `/healthz` 만 공개됩니다(Caddy에서 나머지는 404).
 - 관리 UI는 `127.0.0.1:8081` 에만 열립니다. 원격에서는 SSH 터널로 접속하세요.
   `ssh -L 8081:127.0.0.1:8081 server` 후 http://localhost:8081 로 엽니다.
   인터넷에 열어야 한다면 `deploy/Caddyfile` 의 IP 허용 목록 예시를 쓰세요.
@@ -119,6 +120,10 @@ docker compose up -d
 | `LOG_REDACT_KEYS` | | 추가로 마스킹할 JSON 키 (쉼표 구분) |
 | `MCP_ALLOWED_ORIGINS` | | `/mcp` 를 부를 수 있는 브라우저 Origin. 비우면 Origin 헤더가 있는 요청을 모두 거부 |
 | `MCP_BODY_LIMIT_BYTES` / `TUNNEL_MAX_PAYLOAD_BYTES` | 4 MiB / 16 MiB | 요청 본문·터널 메시지 최대 크기 |
+| `FILES_ENABLED` | true | 파일 중계(앱↔Agent 직접 업로드·다운로드) 사용 |
+| `FILES_MAX_BYTES` | 52428800 | 중계 파일 하나 최대 크기 (50 MiB) |
+| `FILES_DEFAULT_TTL_SEC` / `FILES_MAX_TTL_SEC` | 900 / 3600 | 파일 슬롯 기본·최대 유효 시간 |
+| `FILES_SERVER_QUOTA_BYTES` / `FILES_GLOBAL_QUOTA_BYTES` | 200 MiB / 1 GiB | 서버별·전체 파일 총량 |
 
 ## 앱에 붙이기
 

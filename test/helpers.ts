@@ -2,13 +2,17 @@ import WebSocket from 'ws';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import type { AddressInfo } from 'node:net';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { loadConfig, type Config } from '../src/config.js';
 import { openMemoryDatabase } from '../src/db.js';
 import { createRuntime, type Runtime } from '../src/app.js';
 
 export async function startGateway(overrides: Partial<Config> = {}): Promise<{ rt: Runtime; base: string; wsBase: string }> {
+  const base0 = loadConfig();
   const cfg: Config = {
-    ...loadConfig(),
+    ...base0,
     port: 0,
     host: '127.0.0.1',
     adminPort: null,
@@ -17,6 +21,7 @@ export async function startGateway(overrides: Partial<Config> = {}): Promise<{ r
     defaultWaitForDeviceMs: 0,
     webDir: '/nonexistent',
     ...overrides,
+    files: { ...base0.files, dir: fs.mkdtempSync(path.join(os.tmpdir(), 'mgw-files-')), ...overrides.files },
   };
   const rt = await createRuntime(cfg, openMemoryDatabase());
   await rt.publicApp.listen({ host: '127.0.0.1', port: 0 });
@@ -61,6 +66,23 @@ export class FakeApp {
 
   send(f: Json) {
     this.ws.send(JSON.stringify(f));
+  }
+
+  private rpcSeq = 0;
+  /** Sends a gateway control call and resolves with the rpc_result / rpc_error frame. */
+  rpc(method: string, params: Json = {}): Promise<Json> {
+    const id = `r${++this.rpcSeq}`;
+    return new Promise((resolve) => {
+      const on = (data: WebSocket.RawData) => {
+        const f = JSON.parse(data.toString()) as Json;
+        if ((f.type === 'rpc_result' || f.type === 'rpc_error') && f.id === id) {
+          this.ws.off('message', on);
+          resolve(f);
+        }
+      };
+      this.ws.on('message', on);
+      this.send({ type: 'rpc', id, method, params });
+    });
   }
 
   close(): Promise<void> {

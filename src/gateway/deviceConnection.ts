@@ -13,6 +13,7 @@ export interface DeviceConnectionHandlers {
   onHello(conn: DeviceConnection): void;
   onClose(conn: DeviceConnection, code: number, reason: string): void;
   onProtocolError(conn: DeviceConnection, message: string): void;
+  onRpc(conn: DeviceConnection, id: string | number, method: string, params: Record<string, unknown>): void;
 }
 
 /** One WebSocket tunnel from an app instance. */
@@ -35,6 +36,8 @@ export class DeviceConnection {
     readonly tokenId: string,
     readonly tokenLabel: string,
     readonly ip: string,
+    /** External base URL the app used to reach the gateway (for URLs handed back to it). */
+    readonly baseUrl: string,
     private readonly handlers: DeviceConnectionHandlers,
     heartbeatMs: number,
   ) {
@@ -111,6 +114,9 @@ export class DeviceConnection {
         break;
       case 'close':
         if (this.sessions.has(f.session)) this.handlers.onSessionClose(this, f.session);
+        break;
+      case 'rpc':
+        this.handlers.onRpc(this, f.id, f.method, f.params ?? {});
         break;
     }
   }

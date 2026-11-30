@@ -11,6 +11,7 @@ export interface ServerRow {
   waitForDeviceMs: number | null;
   logPayloads: boolean;
   maxLoggedPayloadBytes: number;
+  filesRequireApiKey: boolean;
   serverInfo: unknown;
   capabilities: unknown;
   tools: unknown[] | null;
@@ -67,6 +68,7 @@ function mapServer(r: any): ServerRow {
     waitForDeviceMs: r.wait_for_device_ms,
     logPayloads: !!r.log_payloads,
     maxLoggedPayloadBytes: r.max_logged_payload_bytes,
+    filesRequireApiKey: !!r.files_require_api_key,
     serverInfo: json(r.server_info),
     capabilities: json(r.capabilities),
     tools: json(r.tools) as unknown[] | null,
@@ -109,6 +111,7 @@ export interface ServerInput {
   waitForDeviceMs?: number | null;
   logPayloads?: boolean;
   maxLoggedPayloadBytes?: number;
+  filesRequireApiKey?: boolean;
 }
 
 export class Store {
@@ -164,6 +167,7 @@ export class Store {
       waitForDeviceMs: 'wait_for_device_ms',
       logPayloads: 'log_payloads',
       maxLoggedPayloadBytes: 'max_logged_payload_bytes',
+      filesRequireApiKey: 'files_require_api_key',
     };
     const sets: string[] = [];
     const vals: unknown[] = [];

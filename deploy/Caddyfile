@@ -1,8 +1,8 @@
 {$GATEWAY_DOMAIN} {
 	encode zstd gzip
 
-	# Only the public surface is proxied: MCP endpoint for agents, tunnel for apps, health check.
-	@public path /mcp/* /tunnel /healthz
+	# Only the public surface is proxied: MCP endpoint for agents, tunnel for apps, file relay, health check.
+	@public path /mcp/* /tunnel /files/* /healthz
 	handle @public {
 		reverse_proxy gateway:8080 {
 			# SSE / long-lived streams must not be buffered.

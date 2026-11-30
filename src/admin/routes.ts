@@ -1,5 +1,8 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { Config } from '../config.js';
 import type { Store } from '../store.js';
 import type { Gateway } from '../gateway/gateway.js';
@@ -7,6 +10,15 @@ import type { LiveBus, LogWriter } from '../logging.js';
 import { hashPassword } from '../lib/crypto.js';
 import { type AdminAuth, passwordSchema, publicUser } from './auth.js';
 import { TUNNEL_PATH } from '../gateway/tunnel.js';
+
+const APP_VERSION = (() => {
+  try {
+    const p = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../package.json');
+    return (JSON.parse(fs.readFileSync(p, 'utf8')) as { version: string }).version;
+  } catch {
+    return 'unknown';
+  }
+})();
 
 const slugSchema = z
   .string()
@@ -23,6 +35,7 @@ const serverBody = z.object({
   waitForDeviceMs: z.number().int().min(0).max(120_000).nullable().optional(),
   logPayloads: z.boolean().optional(),
   maxLoggedPayloadBytes: z.number().int().min(0).max(4 * 1024 * 1024).optional(),
+  filesRequireApiKey: z.boolean().optional(),
 });
 
 const keyBody = z.object({
@@ -58,7 +71,7 @@ export function registerAdminRoutes(
   app.get('/api/info', async (req) => {
     const base = publicBase(req);
     return {
-      version: process.env.APP_VERSION ?? '0.1.0',
+      version: APP_VERSION,
       publicUrl: base,
       mcpUrlTemplate: `${base}/mcp/{slug}`,
       tunnelUrl: `${base.replace(/^http/, 'ws')}${TUNNEL_PATH}`,
@@ -123,6 +136,26 @@ export function registerAdminRoutes(
     store.deleteServer(s.id);
     gw.invalidateServer(s.id);
     audit(req, 'server.deleted', s.id, `Server "${s.name}" (${s.slug}) deleted`);
+    return { ok: true };
+  });
+
+  // ---------------------------------------------------------------- relayed files
+  app.get<{ Params: { id: string } }>('/api/servers/:id/files', async (req, reply) => {
+    if (!store.getServer(req.params.id)) return reply.code(404).send({ error: 'not_found' });
+    return {
+      enabled: gw.files.enabled,
+      limits: gw.files.enabled ? { ...gw.files.welcomeInfo(), serverQuotaBytes: cfg.files.serverQuotaBytes } : null,
+      items: gw.files.listActive(req.params.id),
+    };
+  });
+
+  app.delete<{ Params: { id: string; fileId: string } }>('/api/servers/:id/files/:fileId', async (req, reply) => {
+    try {
+      gw.files.delete(req.params.id, req.params.fileId, `admin ${actor(req)}`);
+    } catch {
+      return reply.code(404).send({ error: 'not_found' });
+    }
+    audit(req, 'file.deleted', req.params.id, 'Relayed file deleted by admin', { fileId: req.params.fileId });
     return { ok: true };
   });
 
