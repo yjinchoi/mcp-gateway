@@ -35,7 +35,15 @@ Gateway는 Agent의 요청을 터널로 앱에 넘기고 앱의 응답을 Agent�
 
 ## 설치
 
-공개 Docker 이미지 `ghcr.io/yjinchoi/mcp-gateway` 를 씁니다. linux/amd64·arm64를 지원하고, 소스를 빌드할 필요가 없습니다.
+공개 Docker 이미지를 씁니다. linux/amd64·arm64를 지원하고, 소스를 빌드할 필요가 없습니다.
+같은 이미지를 두 레지스트리에 올리므로 편한 쪽을 쓰면 됩니다.
+
+| 레지스트리 | 이미지 |
+|---|---|
+| GitHub Container Registry (compose 기본값) | `ghcr.io/yjinchoi/mcp-gateway` |
+| Docker Hub | `yjinchoi/mcp-gateway` (<https://hub.docker.com/r/yjinchoi/mcp-gateway>) |
+
+Docker Hub는 로그인하지 않은 다운로드에 횟수 제한이 있습니다. 자주 받는 환경이라면 GHCR을 권장합니다.
 
 | 태그 | 내용 |
 |---|---|
@@ -53,6 +61,7 @@ docker run -d --name mcp-gateway --restart unless-stopped \
 docker logs mcp-gateway | grep -A3 "Initial admin"     # 1회용 관리자 비밀번호
 ```
 
+- Docker Hub 이미지를 쓰려면 마지막 줄을 `yjinchoi/mcp-gateway:latest` 로 바꾸세요.
 - 이 방식은 HTTPS를 직접 제공하지 않습니다. 앞단에 리버스 프록시(TLS)를 두세요.
 - 프록시가 없다면 아래 「운영 배포」의 compose 구성을 쓰세요. Caddy가 인증서를 자동으로 발급합니다.
 
