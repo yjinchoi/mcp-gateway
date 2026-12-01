@@ -7,12 +7,12 @@ async function main() {
   const db = openDatabase(cfg.dataDir);
   const rt = await createRuntime(cfg, db);
 
-  const generated = await rt.auth.bootstrap();
+  const generated = await rt.auth.bootstrap((m) => rt.publicApp.log.warn(m));
   if (generated) {
     // Printed once, only when the database is created without ADMIN_PASSWORD.
     process.stdout.write(
       `\n==================================================================\n` +
-        ` Initial admin account created\n   username: ${cfg.initialAdminUsername}\n   password: ${generated}\n` +
+        ` Initial admin account created\n   username: ${rt.auth.bootstrappedUsername}\n   password: ${generated}\n` +
         ` You will be asked to change it on first login.\n` +
         `==================================================================\n\n`,
     );

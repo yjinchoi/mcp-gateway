@@ -116,7 +116,10 @@ claude mcp add --transport http demo http://localhost:8080/mcp/<slug> --header "
    - **환경 변수**: 이미지 기본값이 미리 채워져 있습니다. **`PUBLIC_URL` 만 입력** 하면 됩니다.
      - 예: `https://gw.내도메인` 또는 `https://<NAS>.<tailnet>.ts.net`
      - 끝에 `/` 를 붙이지 않습니다.
-     - 처음 관리자 비밀번호를 정하려면 `ADMIN_PASSWORD` 를 추가합니다. 없으면 로그에 1회용 비밀번호가 출력됩니다.
+     - 처음 관리자 계정은 `ADMIN_USERNAME`(기본 `admin`)과 `ADMIN_PASSWORD`(12자 이상)로 정할 수 있습니다. 둘 다 생성 화면에 나옵니다.
+       - `ADMIN_PASSWORD` 를 비워 두면 로그에 1회용 비밀번호가 출력됩니다.
+       - 이 값은 **데이터가 비어 있을 때(처음 시작할 때)만** 쓰입니다.
+       - 계정이 만들어진 뒤에는 컨테이너 설정에서 지워도 됩니다. 이미 계정이 있으면 무시하고 로그에 알려 줍니다.
 4. **관리 UI 열기**
    - 같은 네트워크에서 `http://NAS주소:8081` 로 접속합니다.
    - `COOKIE_SECURE=auto` 라 HTTP 내부망 접속에서도 로그인됩니다.
@@ -157,7 +160,7 @@ docker compose up -d
 | `PUBLIC_URL` | (비움) | **외부 접속 주소**(예: `https://gw.example.com`). 앱 터널·MCP·파일 중계 URL의 기준. 비우면 요청 주소로 추측하고 관리 UI에 경고 |
 | `TRUST_PROXY` | true (이미지) | 리버스 프록시 한 단계를 신뢰해 실제 클라이언트 IP를 기록. 프록시 없이 인터넷에 직접 노출할 때는 `false` |
 | `COOKIE_SECURE` | auto | 관리 쿠키. `auto` 는 HTTPS 페이지에서 Secure 쿠키, HTTP 페이지에서 일반 쿠키. `true` 는 HTTPS 전용 |
-| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | admin / (자동 생성) | 빈 DB에서 처음 만드는 관리자 |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | admin / (비움) | 빈 DB에서 처음 만드는 관리자. 비밀번호는 12자 이상, 비우면 1회용 비밀번호를 로그에 출력. 계정이 이미 있으면 무시 |
 | `ADMIN_SESSION_TTL_HOURS` | 12 | 관리자 로그인 최대 유지 시간 (2시간 미사용 시 만료) |
 | `REQUEST_TIMEOUT_MS` | 60000 | 앱 응답 시간 한도 기본값 (서버별로 변경 가능) |
 | `WAIT_FOR_DEVICE_MS` | 10000 | 앱 재접속 대기 기본값 (서버별로 변경 가능) |

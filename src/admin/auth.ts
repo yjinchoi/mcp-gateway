@@ -49,15 +49,43 @@ export class AdminAuth {
   ) {}
 
   /** Creates the first admin account on an empty database. Returns the generated password if one was generated. */
-  async bootstrap(): Promise<string | null> {
-    if (this.store.countUsers() > 0) return null;
-    const generated = this.cfg.initialAdminPassword ? null : randomId(15);
-    const password = this.cfg.initialAdminPassword ?? generated!;
+  /**
+   * Creates the first admin account on an empty database (ADMIN_USERNAME / ADMIN_PASSWORD).
+   * Returns the generated one-time password when no usable ADMIN_PASSWORD was given.
+   * `notice` receives operator-facing explanations (ignored or invalid settings).
+   */
+  async bootstrap(notice: (message: string) => void = () => undefined): Promise<string | null> {
+    const envPassword = this.cfg.initialAdminPassword;
+    if (this.store.countUsers() > 0) {
+      if (envPassword)
+        notice(
+          'ADMIN_PASSWORD is ignored because admin accounts already exist (it is only used on an empty database). ' +
+            'Change passwords in the admin UI or with `node dist/cli/resetPassword.js <user>`, and remove ADMIN_PASSWORD from the container settings.',
+        );
+      return null;
+    }
+    let username = this.cfg.initialAdminUsername.trim();
+    if (!/^[A-Za-z0-9._@-]{2,64}$/.test(username)) {
+      notice(`ADMIN_USERNAME "${username.slice(0, 64)}" is invalid (2-64 letters, digits or ._@-); using "admin".`);
+      username = 'admin';
+    }
+    let usable = envPassword;
+    if (usable && usable.length < PASSWORD_MIN) {
+      notice(`ADMIN_PASSWORD is ignored: it must be at least ${PASSWORD_MIN} characters. A one-time password was generated instead.`);
+      usable = null;
+    }
+    const generated = usable ? null : randomId(15);
     // A generated password must be changed on first login; a password supplied via env is the operator's choice.
-    this.store.createUser(this.cfg.initialAdminUsername, await hashPassword(password), generated !== null);
-    this.gw.logEvent('info', 'audit.user.bootstrap', null, `Initial admin user "${this.cfg.initialAdminUsername}" created`);
+    this.store.createUser(username, await hashPassword(usable ?? generated!), generated !== null);
+    this.gw.logEvent('info', 'audit.user.bootstrap', null, `Initial admin user "${username}" created`);
+    if (usable)
+      notice(`Initial admin account "${username}" created with ADMIN_PASSWORD. You can now remove ADMIN_PASSWORD from the container settings.`);
+    this.bootstrappedUsername = username;
     return generated;
   }
+
+  /** Username actually used by the last bootstrap (after validation). */
+  bootstrappedUsername: string | null = null;
 
   private createSession(req: FastifyRequest, reply: FastifyReply, user: UserRow): string {
     const sid = randomId(32);
