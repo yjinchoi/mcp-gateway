@@ -41,3 +41,22 @@ describe('initial admin from ADMIN_USERNAME / ADMIN_PASSWORD', () => {
     });
   });
 });
+
+describe('"auto" placeholders from container UIs', () => {
+  it('treats PUBLIC_URL / ADMIN_PASSWORD / ADMIN_USERNAME = auto as unset', async () => {
+    const { loadConfig } = await import('../src/config.js');
+    const saved = { ...process.env };
+    try {
+      Object.assign(process.env, { PUBLIC_URL: 'auto', ADMIN_PASSWORD: 'AUTO', ADMIN_USERNAME: 'auto', COOKIE_SECURE: 'auto' });
+      const c = loadConfig();
+      expect(c.publicUrl).toBeNull();
+      expect(c.initialAdminPassword).toBeNull();
+      expect(c.initialAdminUsername).toBe('admin');
+      expect(c.cookieSecure).toBe('auto');
+      process.env.PUBLIC_URL = 'https://gw.example.ts.net/';
+      expect(loadConfig().publicUrl).toBe('https://gw.example.ts.net');
+    } finally {
+      process.env = saved;
+    }
+  });
+});

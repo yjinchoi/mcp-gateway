@@ -57,6 +57,15 @@ function bool(name: string, def: boolean): boolean {
   return ['1', 'true', 'yes', 'on'].includes(raw.toLowerCase());
 }
 
+/**
+ * "auto" (or empty) means "not set". Container UIs such as Synology Container Manager refuse
+ * empty environment values, so the image ships "auto" placeholders instead.
+ */
+function unlessAuto(v: string | undefined): string | undefined {
+  const t = v?.trim();
+  return !t || t.toLowerCase() === 'auto' ? undefined : t;
+}
+
 function list(name: string): string[] {
   return (process.env[name] ?? '')
     .split(',')
@@ -67,7 +76,7 @@ function list(name: string): string[] {
 export function loadConfig(): Config {
   const port = int('PORT', 8080, 1);
   const adminPortRaw = int('ADMIN_PORT', 0);
-  const publicUrl = process.env.PUBLIC_URL?.replace(/\/+$/, '') || null;
+  const publicUrl = unlessAuto(process.env.PUBLIC_URL)?.replace(/\/+$/, '') || null;
   return {
     host: process.env.HOST || '0.0.0.0',
     port,
@@ -83,8 +92,8 @@ export function loadConfig(): Config {
       return ['1', 'true', 'yes', 'on'].includes(v);
     })(),
     adminSessionTtlHours: int('ADMIN_SESSION_TTL_HOURS', 12, 1),
-    initialAdminUsername: process.env.ADMIN_USERNAME || 'admin',
-    initialAdminPassword: process.env.ADMIN_PASSWORD || null,
+    initialAdminUsername: unlessAuto(process.env.ADMIN_USERNAME) || 'admin',
+    initialAdminPassword: unlessAuto(process.env.ADMIN_PASSWORD) || null,
     logRetentionDays: int('LOG_RETENTION_DAYS', 14, 1),
     logMaxRows: int('LOG_MAX_ROWS', 500_000, 1000),
     defaultRequestTimeoutMs: int('REQUEST_TIMEOUT_MS', 60_000, 1000),

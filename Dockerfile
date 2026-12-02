@@ -40,20 +40,21 @@ COPY --chown=root:root --chmod=0755 docker/entrypoint.sh /usr/local/bin/mcp-gate
 #
 # Defaults below show up pre-filled in container UIs (e.g. Synology Container Manager).
 # Only PUBLIC_URL normally needs a value: the external https:// address of this gateway.
+# "auto" means "not set / decide automatically" (some UIs reject empty values).
 #   ADMIN_PORT=8081     admin UI/API on its own port (do not expose it to the internet)
 #   TRUST_PROXY=true    trust one reverse-proxy hop (Tailscale Serve, Caddy, DSM, nginx)
 #   COOKIE_SECURE=auto  Secure admin cookie on https, plain cookie on http://LAN
-#   PUID/PGID empty     run as the owner of /data (or 1000:1000 when /data is owned by root)
+#   PUID/PGID=auto      run as the owner of /data (or 1000:1000 when /data is owned by root)
 #   ADMIN_USERNAME/ADMIN_PASSWORD  first admin account, used only while the database is empty
-#                       (password >= 12 chars; empty = one-time password printed to the log)
-ENV PUBLIC_URL="" \
+#                       (password >= 12 chars; auto = one-time password printed to the log)
+ENV PUBLIC_URL=auto \
     ADMIN_USERNAME=admin \
-    ADMIN_PASSWORD="" \
+    ADMIN_PASSWORD=auto \
     ADMIN_PORT=8081 \
     TRUST_PROXY=true \
     COOKIE_SECURE=auto \
-    PUID="" \
-    PGID=""
+    PUID=auto \
+    PGID=auto
 VOLUME ["/data"]
 EXPOSE 8080 8081
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 CMD ["node", "dist/cli/healthcheck.js"]

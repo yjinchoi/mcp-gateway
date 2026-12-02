@@ -2,7 +2,7 @@
 # Starts the gateway as an unprivileged user.
 #
 # When the container starts as root (the image default), the gateway runs as PUID:PGID.
-# If PUID/PGID are empty, the owner of the data directory is used when it is not root
+# If PUID/PGID are "auto" or empty, the owner of the data directory is used when it is not root
 # (so NAS shared folders keep their owner), otherwise 1000:1000 (the "node" user).
 # The data directory is made writable for that user, then privileges are dropped.
 # This makes host-folder mounts work out of the box on NAS devices (Synology, QNAP, …).
@@ -10,6 +10,9 @@
 set -eu
 
 DATA_DIR="${DATA_DIR:-/data}"
+# "auto" (the image default) or empty means: detect from the data directory owner.
+if [ "${PUID:-}" = "auto" ]; then PUID=""; fi
+if [ "${PGID:-}" = "auto" ]; then PGID=""; fi
 
 if [ "$(id -u)" = "0" ]; then
   mkdir -p "$DATA_DIR"

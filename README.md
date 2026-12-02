@@ -66,7 +66,8 @@ docker logs mcp-gateway | grep -A3 "Initial admin"     # 1회용 관리자 비�
   - `ADMIN_PORT=8081`: 관리 UI 분리
   - `TRUST_PROXY=true`
   - `COOKIE_SECURE=auto`
-  - `PUID`/`PGID` 비움: `/data` 소유자로 실행
+  - `PUID`/`PGID=auto`: `/data` 소유자로 실행
+  - `PUBLIC_URL`, `ADMIN_PASSWORD` 의 기본값 `auto` 는 「설정 안 함」이라는 뜻입니다. Synology Container Manager가 빈 값을 허용하지 않아 빈 값 대신 넣었습니다.
 - 이 방식은 HTTPS를 직접 제공하지 않습니다. 앞단에 리버스 프록시(TLS)를 두세요.
 - 프록시가 없다면 아래 「운영 배포」의 compose 구성을 쓰세요. Caddy가 인증서를 자동으로 발급합니다.
 
@@ -98,7 +99,7 @@ claude mcp add --transport http demo http://localhost:8080/mcp/<slug> --header "
 - 데이터는 컨테이너의 `/data` 에 저장됩니다. Docker 볼륨이나 호스트 폴더를 연결하세요.
   - **컨테이너를 다시 만들 때도 같은 폴더를 연결해야** 설정과 토큰이 유지됩니다.
 - **Gateway는 root로 실행되지 않습니다.** 컨테이너는 root로 시작해 실행 사용자를 정하고 `/data` 권한을 맞춘 뒤, 그 사용자로 내려가 실행됩니다.
-  - `PUID`/`PGID` 가 비어 있으면(기본) **`/data` 폴더의 소유자로 실행** 합니다. NAS 공유 폴더는 소유자를 바꾸지 않고 그대로 씁니다.
+  - `PUID`/`PGID` 가 `auto`(기본)이거나 비어 있으면 **`/data` 폴더의 소유자로 실행** 합니다. NAS 공유 폴더는 소유자를 바꾸지 않고 그대로 씁니다.
   - 폴더 소유자가 root이면 `1000:1000` 으로 실행하고 폴더 소유자를 그쪽으로 맞춥니다.
   - `PUID`/`PGID` 에 값을 넣으면 그 uid/gid로 실행합니다.
   - `--user`(compose의 `user:`)로 직접 사용자를 지정하면 이 단계를 건너뜁니다. 이때는 그 사용자가 `/data` 에 쓸 수 있어야 합니다.
@@ -113,11 +114,11 @@ claude mcp add --transport http demo http://localhost:8080/mcp/<slug> --header "
    - **포트**: 로컬 포트 `8080` → 컨테이너 `8080`, 로컬 포트 `8081` → 컨테이너 `8081`
      - 8081(관리 UI)은 공유기에서 포트 포워딩하지 마세요.
    - **볼륨**: `docker/mcp-gateway` → `/data`
-   - **환경 변수**: 이미지 기본값이 미리 채워져 있습니다. **`PUBLIC_URL` 만 입력** 하면 됩니다.
+   - **환경 변수**: 이미지 기본값이 미리 채워져 있습니다(0.3.2 이상). **`PUBLIC_URL` 의 `auto` 를 실제 주소로 바꾸기만** 하면 됩니다. 나머지 `auto` 값은 그대로 둡니다.
      - 예: `https://gw.내도메인` 또는 `https://<NAS>.<tailnet>.ts.net`
      - 끝에 `/` 를 붙이지 않습니다.
      - 처음 관리자 계정은 `ADMIN_USERNAME`(기본 `admin`)과 `ADMIN_PASSWORD`(12자 이상)로 정할 수 있습니다. 둘 다 생성 화면에 나옵니다.
-       - `ADMIN_PASSWORD` 를 비워 두면 로그에 1회용 비밀번호가 출력됩니다.
+       - `ADMIN_PASSWORD` 를 `auto` 로 두면 로그에 1회용 비밀번호가 출력됩니다.
        - 이 값은 **데이터가 비어 있을 때(처음 시작할 때)만** 쓰입니다.
        - 계정이 만들어진 뒤에는 컨테이너 설정에서 지워도 됩니다. 이미 계정이 있으면 무시하고 로그에 알려 줍니다.
 4. **관리 UI 열기**
@@ -155,12 +156,12 @@ docker compose up -d
 | 변수 | 기본값 | 설명 |
 |---|---|---|
 | `PORT` | 8080 | 공개 포트 (MCP·터널) |
-| `PUID` / `PGID` | (비움) | Gateway를 실행할 uid/gid. 비우면 `/data` 소유자(root면 1000:1000) |
+| `PUID` / `PGID` | auto | Gateway를 실행할 uid/gid. `auto` 면 `/data` 소유자(root면 1000:1000) |
 | `ADMIN_PORT` | 8081 (이미지) | 관리 UI·API 전용 포트. `PORT` 와 같은 값을 주면 공개 포트에서 함께 제공 |
-| `PUBLIC_URL` | (비움) | **외부 접속 주소**(예: `https://gw.example.com`). 앱 터널·MCP·파일 중계 URL의 기준. 비우면 요청 주소로 추측하고 관리 UI에 경고 |
+| `PUBLIC_URL` | auto | **외부 접속 주소**(예: `https://gw.example.com`). 앱 터널·MCP·파일 중계 URL의 기준. 비우면 요청 주소로 추측하고 관리 UI에 경고 |
 | `TRUST_PROXY` | true (이미지) | 리버스 프록시 한 단계를 신뢰해 실제 클라이언트 IP를 기록. 프록시 없이 인터넷에 직접 노출할 때는 `false` |
 | `COOKIE_SECURE` | auto | 관리 쿠키. `auto` 는 HTTPS 페이지에서 Secure 쿠키, HTTP 페이지에서 일반 쿠키. `true` 는 HTTPS 전용 |
-| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | admin / (비움) | 빈 DB에서 처음 만드는 관리자. 비밀번호는 12자 이상, 비우면 1회용 비밀번호를 로그에 출력. 계정이 이미 있으면 무시 |
+| `ADMIN_USERNAME` / `ADMIN_PASSWORD` | admin / auto | 빈 DB에서 처음 만드는 관리자. 비밀번호는 12자 이상, `auto` 면 1회용 비밀번호를 로그에 출력. 계정이 이미 있으면 무시 |
 | `ADMIN_SESSION_TTL_HOURS` | 12 | 관리자 로그인 최대 유지 시간 (2시간 미사용 시 만료) |
 | `REQUEST_TIMEOUT_MS` | 60000 | 앱 응답 시간 한도 기본값 (서버별로 변경 가능) |
 | `WAIT_FOR_DEVICE_MS` | 10000 | 앱 재접속 대기 기본값 (서버별로 변경 가능) |
