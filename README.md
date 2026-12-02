@@ -176,6 +176,46 @@ docker compose up -d
 | `FILES_DEFAULT_TTL_SEC` / `FILES_MAX_TTL_SEC` | 900 / 3600 | 파일 슬롯 기본·최대 유효 시간 |
 | `FILES_SERVER_QUOTA_BYTES` / `FILES_GLOBAL_QUOTA_BYTES` | 200 MiB / 1 GiB | 서버별·전체 파일 총량 |
 
+## AI Agent 연결
+
+### Claude Code
+
+```bash
+claude mcp add --transport http <이름> https://<gateway>/mcp/<slug> --header "Authorization: Bearer mgw_key_…"
+```
+
+### Claude Desktop
+
+Claude Desktop의 「커넥터 → 사용자 지정 커넥터」는 Anthropic 서버를 거쳐 연결하고 헤더 인증을 지원하지 않습니다. 그래서 다음 두 경우에는 쓸 수 없습니다.
+- tailnet·내부망 전용 Gateway
+- API 키(Bearer) 인증
+
+대신 저장소의 **`tools/mcp-stdio-bridge.mjs`**(의존성 없음, Node.js 18 이상)를 로컬에서 실행하도록 등록합니다.
+- 이 스크립트는 API 키를 헤더로 보냅니다.
+- Gateway가 세션을 닫으면 자동으로 다시 연결합니다.
+
+1. **스크립트 받기**
+   ```bash
+   mkdir -p ~/.mcp && curl -fsSL -o ~/.mcp/mcp-stdio-bridge.mjs \
+     https://raw.githubusercontent.com/yjinchoi/mcp-gateway/main/tools/mcp-stdio-bridge.mjs
+   which node        # 절대 경로 확인. Claude Desktop은 셸 PATH(nvm 등)를 읽지 않습니다
+   ```
+2. **설정 파일 열기**: Claude Desktop → 설정 → 개발자 → **구성 편집** 을 누르면 `claude_desktop_config.json` 이 열립니다. `mcpServers` 에 아래 항목을 추가합니다.
+   ```json
+   {
+     "mcpServers": {
+       "flextrip": {
+         "command": "/절대/경로/node",
+         "args": ["/Users/<사용자>/.mcp/mcp-stdio-bridge.mjs", "https://<gateway>/mcp/<slug>"],
+         "env": { "MCP_GATEWAY_KEY": "mgw_key_…" }
+       }
+     }
+   }
+   ```
+3. **재시작**: Claude Desktop을 완전히 종료(⌘Q)했다가 다시 엽니다. 입력창의 도구 목록에 서버가 보이면 연결된 것입니다.
+4. **문제가 생기면** 로그를 확인합니다: `~/Library/Logs/Claude/mcp-server-<이름>.log`
+   - `Unauthorized (HTTP 401)`: 키, slug, 또는 키의 접근 서버를 확인하세요.
+
 ## 앱에 붙이기
 
 앱 쪽 SDK는 제공하지 않습니다. 앱은 **[프로토콜 명세](docs/PROTOCOL.md)** ([PDF](docs/PROTOCOL.pdf)) 를 보고 터널 클라이언트를 직접 구현합니다.
