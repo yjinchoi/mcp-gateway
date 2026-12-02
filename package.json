@@ -1,6 +1,6 @@
 {
   "name": "mcp-gateway",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "private": true,
   "description": "MCP Gateway: exposes MCP servers running inside iPhone apps to AI agents via an outbound WebSocket tunnel",
   "type": "module",
@@ -14,7 +14,8 @@
     "start": "node dist/index.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
-    "reset-password": "node dist/cli/resetPassword.js"
+    "reset-password": "node dist/cli/resetPassword.js",
+    "build:mcpb": "node desktop-extension/build.mjs"
   },
   "dependencies": {
     "@fastify/cookie": "^11.1.5",
@@ -28,6 +29,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@anthropic-ai/mcpb": "^2.1.2",
     "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^26.6.11",
     "@types/ws": "^8.18.2",

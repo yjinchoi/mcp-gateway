@@ -76,6 +76,20 @@ describe('mcp-stdio-bridge (Claude Desktop path)', () => {
     const ask = await waitFor(() => b.msgs.find((m) => m.id === 4), 10_000);
     expect(ask.result.content[0].text).toBe('agent said: pong');
     await b.close();
+    // The bridge ends its gateway session on exit (DELETE).
+    await waitFor(() => rt.gw.listSessions().length === 0);
+  });
+
+  it('accepts DELETE with an empty JSON body (Content-Type set by some clients)', async () => {
+    const b = new Bridge(`${base}/mcp/bridge`, key);
+    await b.request(0, 'initialize', { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'x', version: '1' } });
+    const sid = rt.gw.listSessions()[0]!.mcpSessionId!;
+    const r = await fetch(`${base}/mcp/bridge`, {
+      method: 'DELETE',
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json', 'mcp-session-id': sid, 'mcp-protocol-version': '2025-11-25' },
+    });
+    expect(r.status).toBe(200);
+    await b.close();
   });
 
   it('re-initializes transparently when the gateway dropped the session', async () => {

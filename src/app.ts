@@ -117,6 +117,14 @@ export async function createRuntime(cfg: Config, db: DB): Promise<Runtime> {
   const publicApp = makeApp(cfg);
   securityHeaders(publicApp, cfg);
   publicApp.get('/healthz', async () => ({ ok: true }));
+  // Some MCP clients send `Content-Type: application/json` with an empty body (e.g. on DELETE).
+  // Accept that instead of failing with 400, while keeping Fastify's safe JSON parsing.
+  const defaultJson = publicApp.getDefaultJsonParser('error', 'error');
+  publicApp.addContentTypeParser('application/json', { parseAs: 'string' }, (req, body, done) => {
+    const text = typeof body === 'string' ? body : body.toString('utf8');
+    if (text.trim() === '') return done(null, undefined);
+    return defaultJson(req, text, done);
+  });
   registerMcpEndpoint(publicApp, gw);
   await registerFileRoutes(publicApp, gw);
 

@@ -27,6 +27,8 @@ if (!url || !/^https?:\/\//.test(url) || !key) {
 }
 
 const log = (...a) => process.stderr.write(`[mcp-stdio-bridge] ${a.join(' ')}\n`);
+if (!/\/mcp\/[^/]+\/?$/.test(new URL(url).pathname))
+  log(`warning: ${url} does not look like an MCP Gateway server URL (https://<gateway>/mcp/<slug>)`);
 const out = (msg) => process.stdout.write(`${JSON.stringify(msg)}\n`);
 
 let sessionId = null;
@@ -43,6 +45,7 @@ function headers(extra = {}) {
     'content-type': 'application/json',
     ...extra,
   };
+  for (const [k, v] of Object.entries(h)) if (v === undefined) delete h[k];
   if (sessionId) h['mcp-session-id'] = sessionId;
   if (protocolVersion) h['mcp-protocol-version'] = protocolVersion;
   return h;
@@ -144,7 +147,7 @@ function startGetStream() {
     let delay = 1000;
     while (!ctrl.signal.aborted && !closing) {
       try {
-        const res = await fetch(url, { method: 'GET', headers: headers({ accept: 'text/event-stream' }), signal: ctrl.signal });
+        const res = await fetch(url, { method: 'GET', headers: headers({ accept: 'text/event-stream', 'content-type': undefined }), signal: ctrl.signal });
         if (res.status === 405) return; // server does not offer a standalone stream
         if (res.ok && res.body) {
           delay = 1000;
@@ -194,9 +197,10 @@ async function shutdown() {
   stopGetStream();
   if (sessionId) {
     try {
-      await fetch(url, { method: 'DELETE', headers: headers(), signal: AbortSignal.timeout(3000) });
-    } catch {
-      /* best effort */
+      const res = await fetch(url, { method: 'DELETE', headers: headers({ 'content-type': undefined }), signal: AbortSignal.timeout(3000) });
+      if (process.env.MCP_BRIDGE_DEBUG) log(`DELETE session -> HTTP ${res.status}`);
+    } catch (e) {
+      if (process.env.MCP_BRIDGE_DEBUG) log(`DELETE session failed: ${e.message}`);
     }
   }
   process.exit(0);

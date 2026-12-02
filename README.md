@@ -184,37 +184,52 @@ docker compose up -d
 claude mcp add --transport http <이름> https://<gateway>/mcp/<slug> --header "Authorization: Bearer mgw_key_…"
 ```
 
-### Claude Desktop
+### Claude Desktop — 확장 프로그램(.mcpb)으로 설치 (권장)
 
-Claude Desktop의 「커넥터 → 사용자 지정 커넥터」는 Anthropic 서버를 거쳐 연결하고 헤더 인증을 지원하지 않습니다. 그래서 다음 두 경우에는 쓸 수 없습니다.
+Claude Desktop의 「커넥터 → 사용자 지정 커넥터」는 Anthropic 서버를 거쳐 연결하고 API 키 헤더를 넣을 수 없습니다. 그래서 다음 두 경우에는 쓸 수 없습니다.
 - tailnet·내부망 전용 Gateway
-- API 키(Bearer) 인증
+- API 키 인증
 
-대신 저장소의 **`tools/mcp-stdio-bridge.mjs`**(의존성 없음, Node.js 18 이상)를 로컬에서 실행하도록 등록합니다.
-- 이 스크립트는 API 키를 헤더로 보냅니다.
-- Gateway가 세션을 닫으면 자동으로 다시 연결합니다.
+대신 **Claude Desktop 확장 프로그램** 을 씁니다.
+- 확장은 사용자 컴퓨터에서 실행되므로 Tailscale 안의 Gateway에도 연결됩니다.
+- API 키는 Claude Desktop이 비밀 값으로 보관합니다.
+- 개발자 모드나 설정 파일 편집이 필요 없습니다.
 
-1. **스크립트 받기**
-   ```bash
-   mkdir -p ~/.mcp && curl -fsSL -o ~/.mcp/mcp-stdio-bridge.mjs \
-     https://raw.githubusercontent.com/yjinchoi/mcp-gateway/main/tools/mcp-stdio-bridge.mjs
-   which node        # 절대 경로 확인. Claude Desktop은 셸 PATH(nvm 등)를 읽지 않습니다
-   ```
-2. **설정 파일 열기**: Claude Desktop → 설정 → 개발자 → **구성 편집** 을 누르면 `claude_desktop_config.json` 이 열립니다. `mcpServers` 에 아래 항목을 추가합니다.
-   ```json
-   {
-     "mcpServers": {
-       "flextrip": {
-         "command": "/절대/경로/node",
-         "args": ["/Users/<사용자>/.mcp/mcp-stdio-bridge.mjs", "https://<gateway>/mcp/<slug>"],
-         "env": { "MCP_GATEWAY_KEY": "mgw_key_…" }
-       }
-     }
-   }
-   ```
-3. **재시작**: Claude Desktop을 완전히 종료(⌘Q)했다가 다시 엽니다. 입력창의 도구 목록에 서버가 보이면 연결된 것입니다.
-4. **문제가 생기면** 로그를 확인합니다: `~/Library/Logs/Claude/mcp-server-<이름>.log`
-   - `Unauthorized (HTTP 401)`: 키, slug, 또는 키의 접근 서버를 확인하세요.
+1. **받기**: [최신 릴리스](https://github.com/yjinchoi/mcp-gateway/releases/latest)에서 **`mcp-gateway.mcpb`** 를 받습니다.
+   - 직접 링크: https://github.com/yjinchoi/mcp-gateway/releases/latest/download/mcp-gateway.mcpb
+2. **설치 화면 열기**: 파일을 더블클릭하거나 Claude Desktop 창에 끌어다 놓으면 설치 화면이 열립니다.
+3. **값 입력**
+   - **MCP 서버 URL**: 관리 UI의 「Agent용 MCP URL」. 예: `https://gw.example.com/mcp/my-app`
+   - **API 키**: 관리 UI의 「Agent API 키」에서 발급한 `mgw_key_…`
+4. **설치 확인**: **설치** 를 누르면 끝입니다. 설정 → 확장 프로그램에서 켜고 끄거나 값을 바꿀 수 있습니다.
+
+조직에서 관리하는 Claude Desktop은 관리자 정책으로 직접 만든 확장 설치를 막을 수 있습니다.
+
+**앱 개발자용: 앱 이름을 넣은 확장 만들기**: 앱 이름, 아이콘, 기본 URL을 넣은 확장을 만들어 앱 사용자에게 나눠 줄 수 있습니다.
+```bash
+npm ci
+node desktop-extension/build.mjs --name flextrip --display-name "FlexTrip" \
+  --description "FlexTrip 여행 앱을 Claude에서 사용" --icon path/to/icon-512.png \
+  --default-url https://gw.example.com/mcp/flextrip --out dist/flextrip.mcpb
+```
+
+### Claude Desktop — 설정 파일로 직접 등록 (개발자용)
+
+확장 없이 `claude_desktop_config.json` 에 [`tools/mcp-stdio-bridge.mjs`](tools/mcp-stdio-bridge.mjs)(의존성 없음, Node.js 18 이상)를 등록해도 됩니다. 설정 파일은 Claude Desktop의 개발자 모드 → Edit Config로 엽니다.
+```json
+{
+  "mcpServers": {
+    "my-app": {
+      "command": "/절대/경로/node",
+      "args": ["/절대/경로/mcp-stdio-bridge.mjs", "https://<gateway>/mcp/<slug>"],
+      "env": { "MCP_GATEWAY_KEY": "mgw_key_…" }
+    }
+  }
+}
+```
+- `command` 에는 `which node` 로 확인한 절대 경로를 씁니다. Claude Desktop은 셸 PATH(nvm 등)를 읽지 않습니다.
+- 로그는 `~/Library/Logs/Claude/mcp-server-<이름>.log` 에 남습니다. `Unauthorized (HTTP 401)` 이 나오면 키, slug, 키의 접근 서버를 확인하세요.
+- `mcp-remote` 는 이 Gateway에서 쓸 수 없습니다. 연결 전에 헤더 없이 확인 요청을 보내 401을 받고, OAuth 등록을 시도하다가 실패합니다.
 
 ## 앱에 붙이기
 
