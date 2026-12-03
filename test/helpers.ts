@@ -44,6 +44,10 @@ export class FakeApp {
   toolNames = ['echo', 'slow', 'progress', 'ask', 'fail'];
   /** Extra inputSchema properties for `echo` (simulates a schema change under the same name). */
   echoProps: Json = {};
+  /** Extra tools (name → handler returning a tools/call result), listed after the built-in ones. */
+  extraTools: Record<string, (args: Json) => Json> = {};
+  /** `agent.label` of every `open` frame for an agent session. */
+  openLabels: string[] = [];
   /** Tunnel sessions the gateway opened for its own tool check (not agent sessions). */
   checkSessions = new Set<string>();
   /** tools/list calls from the gateway's tool check. */
@@ -106,7 +110,11 @@ export class FakeApp {
   }
 
   private onFrame(f: Json) {
-    if (f.type === 'open') (f.agent?.label === 'MCP Gateway (tool check)' ? this.checkSessions : this.sessions).add(f.session);
+    if (f.type === 'open') {
+      const check = f.agent?.label === 'MCP Gateway (tool check)';
+      (check ? this.checkSessions : this.sessions).add(f.session);
+      if (!check) this.openLabels.push(f.agent?.label);
+    }
     if (f.type === 'close') this.sessions.delete(f.session);
     if (f.type !== 'message') return;
     const m = f.message as Json;
@@ -130,13 +138,15 @@ export class FakeApp {
       case 'tools/list':
         if (check) this.toolChecks++;
         return this.reply(s, m.id, {
-          tools: this.toolNames.map((name) => ({
+          tools: [...this.toolNames, ...Object.keys(this.extraTools)].map((name) => ({
             name,
             inputSchema: { type: 'object', ...(name === 'echo' ? { properties: this.echoProps } : {}) },
           })),
         });
       case 'tools/call': {
         const name = m.params.name;
+        const extra = this.extraTools[name];
+        if (extra) return this.reply(s, m.id, extra(m.params.arguments ?? {}));
         if (name === 'echo') return this.reply(s, m.id, { content: [{ type: 'text', text: JSON.stringify(m.params.arguments) }] });
         if (name === 'slow') return;
         if (name === 'fail') return this.reply(s, m.id, { content: [{ type: 'text', text: 'nope' }], isError: true });

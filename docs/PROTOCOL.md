@@ -180,7 +180,7 @@ Agent 세션이 이 연결에서 **시작되거나 재개될 때** 옵니다.
 | 필드 | 설명 |
 |---|---|
 | `session` | 터널 세션 ID. 1~128자의 불투명 문자열 |
-| `agent.label` | 관리자가 API 키에 붙인 이름. 앱 UI에 “Claude Code 연결됨” 같은 표시를 할 때 쓸 수 있습니다 |
+| `agent.label` | 관리자가 API 키에 붙인 이름. 앱 UI에 “Claude Code 연결됨” 같은 표시를 할 때 쓸 수 있습니다. Gateway의 시험 콘솔(`/console/{slug}`)에서 연 세션은 `"Test console"`, Gateway의 도구 확인 세션은 `"MCP Gateway (tool check)"` 입니다 |
 
 앱의 처리:
 
@@ -684,7 +684,7 @@ Agent(MCP 클라이언트) 쪽은 표준 **MCP Streamable HTTP** 이므로, 공�
 | 인증 | `Authorization: Bearer mgw_key_…` (헤더만 지원) |
 | 메서드 | `POST` (메시지), `GET` (서버→클라이언트 SSE 스트림), `DELETE` (세션 종료) |
 | 세션 | `initialize` 응답의 `Mcp-Session-Id` 를 이후 요청에 보냄. 세션은 처음 만든 API 키에서만 쓸 수 있음 |
-| Origin | 브라우저 `Origin` 헤더가 있으면 `MCP_ALLOWED_ORIGINS` 에 있어야 함 |
+| Origin | 브라우저 `Origin` 헤더가 있으면 `MCP_ALLOWED_ORIGINS` 에 있어야 함. 예외: 시험 콘솔을 켠 서버에 Gateway 자신의 주소(PUBLIC_URL)에서 온 요청 |
 
 설정 예 (Claude Code):
 

@@ -36,6 +36,7 @@ const serverBody = z.object({
   logPayloads: z.boolean().optional(),
   maxLoggedPayloadBytes: z.number().int().min(0).max(4 * 1024 * 1024).optional(),
   filesRequireApiKey: z.boolean().optional(),
+  testConsole: z.boolean().optional(),
 });
 
 const keyBody = z.object({
@@ -75,6 +76,7 @@ export function registerAdminRoutes(
       publicUrl: base,
       publicUrlConfigured: !!cfg.publicUrl,
       mcpUrlTemplate: `${base}/mcp/{slug}`,
+      consoleUrlTemplate: `${base}/console/{slug}`,
       tunnelUrl: `${base.replace(/^http/, 'ws')}${TUNNEL_PATH}`,
       defaults: {
         requestTimeoutMs: cfg.defaultRequestTimeoutMs,

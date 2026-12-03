@@ -376,7 +376,7 @@ export class Gateway implements DeviceConnectionHandlers {
     s.mcpSessionId = mcpSessionId;
     this.sessionsByMcpId.set(mcpSessionId, s);
     this.sessionsByTunnelId.set(s.tunnelId, s);
-    this.logEvent('info', 'session.opened', s.serverId, `Agent session opened (${s.apiKey.label})`, {
+    this.logEvent('info', 'session.opened', s.serverId, `Agent session opened (${s.agentLabel === s.apiKey.label ? s.apiKey.label : `${s.agentLabel}, key ${s.apiKey.label}`})`, {
       session: mcpSessionId,
       apiKeyId: s.apiKey.id,
       ip: s.ip,

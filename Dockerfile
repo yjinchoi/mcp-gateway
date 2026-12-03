@@ -31,6 +31,7 @@ RUN rm -rf /usr/local/lib/node_modules/npm /usr/local/bin/npm /usr/local/bin/npx
 COPY --from=build --chown=root:root /app/node_modules ./node_modules
 COPY --from=build --chown=root:root /app/dist ./dist
 COPY --from=build --chown=root:root /app/web/dist ./web/dist
+COPY --chown=root:root console ./console
 COPY --chown=root:root package.json ./
 COPY --chown=root:root --chmod=0755 docker/entrypoint.sh /usr/local/bin/mcp-gateway-entrypoint
 

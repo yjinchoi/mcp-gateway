@@ -11,6 +11,7 @@ import { LiveBus, LogWriter } from './logging.js';
 import { Gateway } from './gateway/gateway.js';
 import { registerMcpEndpoint } from './gateway/mcpHttp.js';
 import { registerFileRoutes } from './files/routes.js';
+import { registerConsoleRoutes } from './console/routes.js';
 import { attachTunnel } from './gateway/tunnel.js';
 import { AdminAuth } from './admin/auth.js';
 import { registerAdminRoutes } from './admin/routes.js';
@@ -126,6 +127,7 @@ export async function createRuntime(cfg: Config, db: DB): Promise<Runtime> {
     return defaultJson(req, text, done);
   });
   registerMcpEndpoint(publicApp, gw);
+  registerConsoleRoutes(publicApp, gw);
   await registerFileRoutes(publicApp, gw);
 
   let adminApp: FastifyInstance | null = null;

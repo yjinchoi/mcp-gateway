@@ -21,6 +21,7 @@ Gateway는 Agent의 요청을 터널로 앱에 넘기고 앱의 응답을 Agent�
 - **세션 유지** — 앱이 백그라운드로 가거나 네트워크가 바뀌어 터널이 끊겨도 Agent 세션은 살아 있습니다. 앱이 다시 접속하면 Gateway가 `initialize` 를 재생해 세션을 이어 줍니다.
 - **앱 재접속 대기** — 앱이 방금(15초 안에) 끊겨 재접속 중일 때만 요청이 설정한 시간(기본·최대 10초)만큼 기다립니다.
 - **앱이 꺼져 있어도 연결 유지** — 앱이 연결되어 있지 않으면 `initialize` · `tools/list`(prompts·resources 목록 포함)는 앱이 마지막으로 보낸 값으로 답하고(`listChanged: true`), 도구 호출은 기다리지 않고 바로 `-32010` 에 마지막 연결 시각과 재연결 안내를 담아 돌려줍니다. 앱이 다시 붙으면 앱의 도구 목록을 직접 받아 저장하고, 열린 Agent 세션에 `notifications/tools/list_changed` 를 보냅니다. 도구 이름이 같아도 스키마(`inputSchema` 등)가 바뀌면 바뀐 것으로 봅니다(정규화 JSON 해시).
+- **시험 콘솔(App Review)** — 서버별로 켜는 `/console/{slug}` 페이지에서 그 서버의 API 키로 로그인해, AI 에이전트 없이 버튼으로 도구를 호출합니다(도구 목록 · 앱 정보 · 여행 목록 · 시험 여행 만들기 · 되돌리기 · 고급 `tools/call`). 일반 MCP 세션을 그대로 쓰고, 앱에는 `Test console` 로 보입니다. 절차는 [App Review용 시험 서버 만들기](docs/APP_REVIEW.md).
 - **시간 한도와 취소** — 앱이 응답하지 않으면 Agent에 오류를 돌려주고, 앱에는 `notifications/cancelled` 를 보냅니다.
 - **Web UI 관리**
   - 서버 등록·설정, 앱 토큰과 Agent API 키 발급·폐기
@@ -274,12 +275,13 @@ gateway.start()   // scene active 때 start(), background 때 stop()
   - 세션 쿠키는 `__Host-` 접두어에 HttpOnly·Secure·SameSite=Strict를 씁니다.
   - 변경 요청에는 CSRF 토큰과 Origin 검사를 적용하고, 비밀번호를 바꾸면 다른 세션을 끊습니다.
 - **웹 보안** — 엄격한 CSP(`script-src 'self'`, 인라인 스크립트 없음), `frame-ancestors 'none'`, HSTS, `nosniff`, `no-referrer` 헤더를 붙이고, API 응답은 `no-store` 로 둡니다.
-- **MCP 엔드포인트** — DNS 리바인딩을 막기 위해 허용하지 않은 브라우저 Origin은 거부합니다. 요청 본문 크기를 제한하고, 키마다 동시 세션을 100개로 제한합니다.
+- **MCP 엔드포인트** — DNS 리바인딩을 막기 위해 허용하지 않은 브라우저 Origin은 거부합니다(시험 콘솔을 켠 서버에 Gateway 자신의 주소에서 온 요청만 예외 — 그때도 API 키는 필요합니다). 요청 본문 크기를 제한하고, 키마다 동시 세션을 100개로 제한합니다.
 - **로그 개인정보** — `password`, `token`, `secret`, `authorization`, `api_key` 등의 값은 마스킹합니다. 서버별로 본문 기록을 끌 수 있고, 보존 기간이 지나면 자동 삭제됩니다.
 - **컨테이너**
   - non-root 사용자로 읽기 전용 파일시스템에서 돌고, 모든 capability를 제거하고 `no-new-privileges` 를 켭니다.
   - 런타임 이미지에서 npm을 뺐습니다.
   - 관리 포트는 localhost에만 바인딩합니다.
+- **시험 콘솔** — 기본은 꺼짐이고 관리 UI에서 서버별로만 켭니다(끈 서버는 404). API 키로만 로그인하며 키는 브라우저 탭의 sessionStorage 에만 두고 `Authorization` 헤더로만 보냅니다(URL 금지). 페이지는 인라인 스크립트 없는 CSP · `frame-ancestors 'none'` 이고, 키 범위 · 속도 제한 · 감사 로그는 일반 Agent와 같습니다.
 - **감사 로그** — 서버, 토큰, 키, 사용자 변경과 로그 내보내기, 강제 연결 해제를 누가 언제 했는지 기록합니다.
 
 앱 연동 규격은 [`docs/PROTOCOL.md`](docs/PROTOCOL.md), 내부 설계는 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) 에 있습니다.

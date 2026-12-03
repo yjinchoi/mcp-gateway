@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="referrer" content="no-referrer" />
+    <meta name="robots" content="noindex, nofollow" />
+    <title>MCP Test Console</title>
+    <link rel="stylesheet" href="/console-assets/console.css" />
+    <script type="module" src="/console-assets/console.js"></script>
+  </head>
+  <body>
+    <header class="top">
+      <div>
+        <h1 data-i18n="title">MCP Test Console</h1>
+        <p class="sub" id="server-name"></p>
+      </div>
+      <button type="button" class="link" id="lang" aria-label="Language">한국어</button>
+    </header>
+
+    <main>
+      <section id="login" class="card">
+        <h2 data-i18n="loginTitle">Sign in with your API key</h2>
+        <p class="muted" data-i18n="loginHelp">Use the API key (mgw_key_…) you were given for this server. It stays in this browser tab only.</p>
+        <form id="login-form" autocomplete="off">
+          <label for="key" data-i18n="apiKey">API key</label>
+          <input id="key" name="key" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="mgw_key_…" required />
+          <button type="submit" class="primary" data-i18n="signIn">Sign in</button>
+          <p class="error" id="login-error" role="alert" hidden></p>
+        </form>
+      </section>
+
+      <section id="app" hidden>
+        <div class="card status">
+          <div class="status-row">
+            <span class="dot" id="status-dot"></span>
+            <strong id="status-text">…</strong>
+            <button type="button" class="link" id="refresh" data-i18n="refresh">Refresh</button>
+            <button type="button" class="link" id="logout" data-i18n="signOut">Sign out</button>
+          </div>
+          <p class="muted" id="status-detail"></p>
+          <p class="hint" id="status-hint" hidden data-i18n="offlineHint">Open FlexTrip on the iPhone and keep it on screen.</p>
+        </div>
+
+        <div class="card">
+          <h2 data-i18n="actions">Actions</h2>
+          <div class="buttons">
+            <button type="button" data-action="tools" data-i18n="btnTools">Tools</button>
+            <button type="button" data-action="appInfo" data-i18n="btnAppInfo">App info</button>
+            <button type="button" data-action="trips" data-i18n="btnTrips">List trips</button>
+            <button type="button" data-action="firstTrip" data-i18n="btnFirstTrip">Show first trip</button>
+            <button type="button" data-action="sample" class="write" data-i18n="btnSample">Create a sample 3-day trip</button>
+            <button type="button" data-action="undo" class="write" data-i18n="btnUndo">Undo last change</button>
+          </div>
+          <p class="muted small" data-i18n="writeNote">The two highlighted buttons change data in the app; the app screen updates at once.</p>
+        </div>
+
+        <details class="card">
+          <summary data-i18n="advanced">Advanced: call any tool</summary>
+          <form id="call-form" autocomplete="off">
+            <label for="tool" data-i18n="toolName">Tool name</label>
+            <input id="tool" list="tool-list" autocapitalize="off" spellcheck="false" required />
+            <datalist id="tool-list"></datalist>
+            <label for="args" data-i18n="toolArgs">Arguments (JSON object)</label>
+            <textarea id="args" rows="5" spellcheck="false">{}</textarea>
+            <button type="submit" class="primary" data-i18n="call">Call tool</button>
+          </form>
+        </details>
+
+        <div class="card" id="result-card" hidden>
+          <div class="result-head">
+            <h2 id="result-title"></h2>
+            <span class="pill" id="result-status"></span>
+            <span class="muted small" id="result-time"></span>
+          </div>
+          <p class="hint" id="result-hint" hidden></p>
+          <div id="result-summary"></div>
+          <details>
+            <summary data-i18n="request">Request</summary>
+            <pre id="result-request"></pre>
+          </details>
+          <details open>
+            <summary data-i18n="response">Response</summary>
+            <pre id="result-response"></pre>
+          </details>
+        </div>
+      </section>
+    </main>
+
+    <footer class="muted small" data-i18n="footer">This page uses the same MCP connection an AI agent uses (Streamable HTTP with your API key). Requests appear in the app as “Test console”.</footer>
+  </body>
+</html>

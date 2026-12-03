@@ -12,6 +12,8 @@ export interface ServerRow {
   logPayloads: boolean;
   maxLoggedPayloadBytes: number;
   filesRequireApiKey: boolean;
+  /** Public test console page at /console/<slug> (API-key login). Off by default. */
+  testConsole: boolean;
   serverInfo: unknown;
   capabilities: unknown;
   tools: unknown[] | null;
@@ -84,6 +86,7 @@ function mapServer(r: any): ServerRow {
     logPayloads: !!r.log_payloads,
     maxLoggedPayloadBytes: r.max_logged_payload_bytes,
     filesRequireApiKey: !!r.files_require_api_key,
+    testConsole: !!r.test_console,
     serverInfo: json(r.server_info),
     capabilities: json(r.capabilities),
     tools: json(r.tools) as unknown[] | null,
@@ -134,6 +137,7 @@ export interface ServerInput {
   logPayloads?: boolean;
   maxLoggedPayloadBytes?: number;
   filesRequireApiKey?: boolean;
+  testConsole?: boolean;
 }
 
 export class Store {
@@ -160,8 +164,8 @@ export class Store {
     this.db
       .prepare(
         `INSERT INTO servers (id, slug, name, description, enabled, request_timeout_ms, wait_for_device_ms,
-          log_payloads, max_logged_payload_bytes, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          log_payloads, max_logged_payload_bytes, files_require_api_key, test_console, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         id,
@@ -173,6 +177,8 @@ export class Store {
         input.waitForDeviceMs ?? null,
         input.logPayloads === false ? 0 : 1,
         input.maxLoggedPayloadBytes ?? 65536,
+        input.filesRequireApiKey ? 1 : 0,
+        input.testConsole ? 1 : 0,
         now,
         now,
       );
@@ -190,6 +196,7 @@ export class Store {
       logPayloads: 'log_payloads',
       maxLoggedPayloadBytes: 'max_logged_payload_bytes',
       filesRequireApiKey: 'files_require_api_key',
+      testConsole: 'test_console',
     };
     const sets: string[] = [];
     const vals: unknown[] = [];

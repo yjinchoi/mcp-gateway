@@ -156,6 +156,10 @@ const MIGRATIONS: string[] = [
   ALTER TABLE servers ADD COLUMN last_disconnected_at INTEGER;
   ALTER TABLE servers ADD COLUMN last_disconnect_reason TEXT;
   `,
+  // 4: per-server test console (App Review), off by default
+  `
+  ALTER TABLE servers ADD COLUMN test_console INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 /** Explains the most common deployment mistake: a data directory the process cannot write. */

@@ -85,6 +85,8 @@ export class AgentSession {
     readonly apiKey: { id: string; label: string },
     readonly ip: string,
     readonly transport: StreamableHTTPServerTransport,
+    /** Label the app sees for this agent (`open` frame); the API key label unless set. */
+    readonly agentLabel: string = apiKey.label,
   ) {
     transport.onmessage = (m) => void this.fromAgent(m as JsonRpcMessage);
     transport.onerror = () => {
@@ -243,7 +245,7 @@ export class AgentSession {
     this.openedOn = conn;
     conn.sessions.add(this.tunnelId);
     this.gw.bindSession(this, conn);
-    conn.send({ type: 'open', session: this.tunnelId, agent: { label: this.apiKey.label } });
+    conn.send({ type: 'open', session: this.tunnelId, agent: { label: this.agentLabel } });
   }
 
   private detach(conn: DeviceConnection, reason: string): void {
@@ -407,6 +409,7 @@ export class AgentSession {
       serverId: this.serverId,
       apiKeyId: this.apiKey.id,
       apiKeyLabel: this.apiKey.label,
+      agentLabel: this.agentLabel,
       clientInfo: this.clientInfo,
       protocolVersion: this.protocolVersion,
       connectionId: this.connection?.id ?? null,

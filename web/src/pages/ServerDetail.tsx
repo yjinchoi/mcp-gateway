@@ -78,6 +78,11 @@ export function ServerDetailPage({ ctx, id }: { ctx: AppCtx; id: string }) {
             <Field label="Agent용 MCP URL (Streamable HTTP)">
               <CopyField value={mcpUrl} />
             </Field>
+            {s.testConsole && (
+              <Field label="시험 콘솔 URL (API 키로 로그인)">
+                <CopyField value={ctx.info.consoleUrlTemplate.replace('{slug}', s.slug)} />
+              </Field>
+            )}
             <Field label="앱 터널 URL (WebSocket)">
               <CopyField value={ctx.info.tunnelUrl} />
             </Field>
@@ -384,6 +389,7 @@ function SettingsForm({ server, ctx, onSaved, onDelete }: { server: Server; ctx:
     waitForDeviceSec: server.waitForDeviceMs == null ? '' : String(server.waitForDeviceMs / 1000),
     logPayloads: server.logPayloads,
     filesRequireApiKey: server.filesRequireApiKey,
+    testConsole: server.testConsole,
     maxLoggedKb: String(Math.round(server.maxLoggedPayloadBytes / 1024)),
   });
   const [err, setErr] = useState<string | null>(null);
@@ -411,6 +417,7 @@ function SettingsForm({ server, ctx, onSaved, onDelete }: { server: Server; ctx:
                 waitForDeviceMs: f.waitForDeviceSec === '' ? null : Math.round(Number(f.waitForDeviceSec) * 1000),
                 logPayloads: f.logPayloads,
                 filesRequireApiKey: f.filesRequireApiKey,
+                testConsole: f.testConsole,
                 maxLoggedPayloadBytes: Math.round(Number(f.maxLoggedKb) * 1024),
               });
               setSaved(true);
@@ -451,6 +458,11 @@ function SettingsForm({ server, ctx, onSaved, onDelete }: { server: Server; ctx:
             checked={f.filesRequireApiKey}
             onChange={(v) => set('filesRequireApiKey', v)}
             label="파일 중계 URL에도 Agent API 키 요구 (끄면 URL만 알면 받을 수 있음 — curl·WebFetch 호환)"
+          />
+          <Toggle
+            checked={f.testConsole}
+            onChange={(v) => set('testConsole', v)}
+            label="시험 콘솔(Test console) 공개 — /console/<slug> 페이지에서 이 서버의 API 키로 로그인해 AI 없이 도구를 호출합니다(App Review용). 운영 서버에서는 끄세요."
           />
           <ErrorText error={err} />
           <div className="form-actions">

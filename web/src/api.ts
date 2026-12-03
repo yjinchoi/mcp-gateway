@@ -66,6 +66,7 @@ export interface Server {
   logPayloads: boolean;
   maxLoggedPayloadBytes: number;
   filesRequireApiKey: boolean;
+  testConsole: boolean;
   serverInfo: { name?: string; version?: string } | null;
   capabilities: Record<string, unknown> | null;
   tools?: { name: string; title?: string; description?: string; inputSchema?: unknown }[] | null;
@@ -175,6 +176,7 @@ export interface Info {
   publicUrl: string;
   publicUrlConfigured: boolean;
   mcpUrlTemplate: string;
+  consoleUrlTemplate: string;
   tunnelUrl: string;
   defaults: { requestTimeoutMs: number; waitForDeviceMs: number; rateLimitPerMin: number; logRetentionDays: number };
 }
