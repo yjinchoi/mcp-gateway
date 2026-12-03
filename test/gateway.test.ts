@@ -139,7 +139,7 @@ describe('MCP relay', () => {
     const r = await client.callTool({ name: 'echo', arguments: { n: 2 } });
     expect((r.content as { text: string }[])[0]!.text).toBe('{"n":2}');
     expect(app2.initializeCount).toBe(1); // replayed by the gateway
-    expect(app2.frames.some((f) => f.message?.method === 'notifications/initialized')).toBe(true);
+    expect(app2.frames.some((f) => f.message?.method === 'notifications/initialized' && !app2.checkSessions.has(f.session))).toBe(true);
     await client.close();
     await app2.close();
   });

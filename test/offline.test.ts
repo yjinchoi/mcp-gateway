@@ -2,6 +2,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { McpError, ToolListChangedNotificationSchema } from '@modelcontextprotocol/sdk/types.js';
 import { FakeApp, connectAgent, hasAgentStream, sleep, startGateway, waitFor } from './helpers.js';
 import type { Runtime } from '../src/app.js';
+import { listHash } from '../src/gateway/gateway.js';
 
 const GRACE_MS = 600;
 
@@ -94,10 +95,11 @@ describe('app offline', () => {
     await app2.close();
   });
 
-  it('sends list_changed to other sessions when the app returns a different tool list', async () => {
+  it('sends list_changed to all sessions when the app returns a different tool list', async () => {
     const { key, appToken } = setup('update', null);
     const app = new FakeApp(wsBase, appToken);
     await app.connect();
+    await waitFor(() => rt.store.getServerBySlug('update')!.tools); // the gateway's tool check on connect
     const a = await connectAgent(base, 'update', key);
     const b = await connectAgent(base, 'update', key);
     await a.client.listTools();
@@ -114,12 +116,42 @@ describe('app offline', () => {
 
     app.toolNames = ['echo', 'transport_edit'];
     expect((await a.client.listTools()).tools.map((t) => t.name)).toEqual(['echo', 'transport_edit']);
-    await waitFor(() => changedB > 0);
-    expect(changedA).toBe(0);
+    await waitFor(() => changedB > 0 && changedA > 0);
     expect(rt.store.getServerBySlug('update')!.tools!.length).toBe(2);
     await a.client.close();
     await b.client.close();
     await app.close();
+  });
+
+  it('detects a schema change under the same tool names when the app reconnects', async () => {
+    const { key, appToken } = setup('schema', null);
+    const app1 = new FakeApp(wsBase, appToken);
+    await app1.connect();
+    await waitFor(() => app1.toolChecks === 1);
+    const { client, transport } = await connectAgent(base, 'schema', key);
+    const before = (await client.listTools()).tools.find((t) => t.name === 'echo')!;
+    expect(before.inputSchema.properties).toEqual({});
+    await app1.close();
+
+    // App update: same tool names, new inputSchema (like transport_edit's `noTransfer`).
+    let changed = 0;
+    client.setNotificationHandler(ToolListChangedNotificationSchema, () => void changed++);
+    await waitFor(() => hasAgentStream(rt, transport.sessionId));
+    const app2 = new FakeApp(wsBase, appToken);
+    app2.echoProps = { noTransfer: { type: 'boolean' } };
+    await app2.connect();
+    await waitFor(() => changed > 0);
+    expect(app2.toolChecks).toBe(1); // the gateway read the list itself on reconnect
+    const ev = await waitFor(() =>
+      rt.db.prepare("SELECT data FROM events WHERE type = 'app.announced' AND server_id = (SELECT id FROM servers WHERE slug = 'schema') ORDER BY ts DESC").get() as
+        | { data: string }
+        | undefined,
+    );
+    expect(JSON.parse(ev.data).toolsChanged).toBe(true);
+    const after = (await client.listTools()).tools.find((t) => t.name === 'echo')!;
+    expect(after.inputSchema.properties).toEqual({ noTransfer: { type: 'boolean' } });
+    await client.close();
+    await app2.close();
   });
 
   it('waits briefly only while the app is reconnecting', async () => {
@@ -137,6 +169,14 @@ describe('app offline', () => {
     expect((r.content as { text: string }[])[0]!.text).toBe('{"n":1}');
     await client.close();
     await app2.close();
+  });
+
+  it('hashes lists by content, ignoring key and item order', () => {
+    const a = [{ name: 'x', inputSchema: { type: 'object', properties: { a: { type: 'string' } } } }, { name: 'y' }];
+    const reordered = [{ name: 'y' }, { inputSchema: { properties: { a: { type: 'string' } }, type: 'object' }, name: 'x' }];
+    const schemaChanged = [{ name: 'x', inputSchema: { type: 'object', properties: { a: { type: 'number' } } } }, { name: 'y' }];
+    expect(listHash(a)).toBe(listHash(reordered));
+    expect(listHash(a)).not.toBe(listHash(schemaChanged));
   });
 
   it('caps a legacy waitForDeviceMs of 120 s at 10 s', () => {

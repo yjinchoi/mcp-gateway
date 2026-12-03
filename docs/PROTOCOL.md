@@ -439,8 +439,11 @@ Claude Desktop 같은 클라이언트는 시작할 때 `initialize` 가 실패�
 - 목록은 앱이 `nextCursor` 없이 한 번에 보낸 경우에만 저장합니다.
 
 **`notifications/tools/list_changed`** — Gateway는 다음 경우 그 서버의 열린 Agent 세션마다 이 알림을 GET 스트림으로 보냅니다.
-- 앱이 연결되어 `hello` 를 보냈을 때(`hello` 가 없으면 연결 2초 뒤). 저장된 capabilities 에 prompts · resources 가 있으면 `notifications/prompts/list_changed` · `notifications/resources/list_changed` 도 보냅니다.
-- 앱이 돌려준 목록이 저장된 목록과 다를 때(해시 비교). 그 목록을 받아 간 세션은 빼고 보냅니다.
+- 앱이 연결되어 `hello` 를 보냈을 때(`hello` 가 없으면 연결 2초 뒤). 이때 Gateway는 먼저 **도구 확인 세션**으로 앱의 현재 `tools/list` 를 받아 저장(해시 비교)한 뒤 알림을 보냅니다. 저장된 capabilities 에 prompts · resources 가 있으면 `notifications/prompts/list_changed` · `notifications/resources/list_changed` 도 보냅니다.
+- Agent의 목록 요청에 앱이 돌려준 목록이 저장된 목록과 다를 때. 그 서버의 열린 세션 **모두**에 보냅니다.
+- 비교는 도구 **이름만이 아니라 항목 전체**(`inputSchema` · `description` · `annotations` …)의 해시입니다. 객체 키 순서와 항목 순서는 무시합니다(정규화 JSON, SHA-256). 이름 목록만 비교하는 클라이언트도 스키마 변경을 놓치지 않게 하려는 것입니다. 이벤트 로그에 `app.list_changed`(전후 해시 앞 12자리) · `app.announced`(`toolsChanged`)가 남습니다.
+
+**도구 확인 세션** — 앱 연결마다 한 번, Gateway가 자기 이름으로 짧은 세션을 엽니다: `open`(`agent.label` = `"MCP Gateway (tool check)"`) → `initialize` → `notifications/initialized` → `tools/list` → `close`. 앱은 이것을 보통 Agent 세션처럼 처리하면 됩니다(별도 구현 불필요). 이 세션에서 앱이 Agent에게 보내는 요청(sampling 등)은 `-32601` 로 거절됩니다. 10초 안에 답하지 않으면 확인을 건너뛰고 알림만 보냅니다.
 - 앱이 보낸 `list_changed` 는 그 세션에 그대로 전달합니다.
 
 **`-32010` 의 `error.data`**

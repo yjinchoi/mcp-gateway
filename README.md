@@ -20,7 +20,7 @@ Gateway는 Agent의 요청을 터널로 앱에 넘기고 앱의 응답을 Agent�
 - **파일 중계** — KML·CSV·백업 같은 파일을 MCP 메시지에 싣지 않고, 1회용 URL로 앱과 Agent가 HTTPS로 직접 주고받습니다(만료·횟수·용량 제한, 서버별 격리).
 - **세션 유지** — 앱이 백그라운드로 가거나 네트워크가 바뀌어 터널이 끊겨도 Agent 세션은 살아 있습니다. 앱이 다시 접속하면 Gateway가 `initialize` 를 재생해 세션을 이어 줍니다.
 - **앱 재접속 대기** — 앱이 방금(15초 안에) 끊겨 재접속 중일 때만 요청이 설정한 시간(기본·최대 10초)만큼 기다립니다.
-- **앱이 꺼져 있어도 연결 유지** — 앱이 연결되어 있지 않으면 `initialize` · `tools/list`(prompts·resources 목록 포함)는 앱이 마지막으로 보낸 값으로 답하고(`listChanged: true`), 도구 호출은 기다리지 않고 바로 `-32010` 에 마지막 연결 시각과 재연결 안내를 담아 돌려줍니다. 앱이 다시 붙거나 도구 목록이 바뀌면 열린 Agent 세션에 `notifications/tools/list_changed` 를 보냅니다.
+- **앱이 꺼져 있어도 연결 유지** — 앱이 연결되어 있지 않으면 `initialize` · `tools/list`(prompts·resources 목록 포함)는 앱이 마지막으로 보낸 값으로 답하고(`listChanged: true`), 도구 호출은 기다리지 않고 바로 `-32010` 에 마지막 연결 시각과 재연결 안내를 담아 돌려줍니다. 앱이 다시 붙으면 앱의 도구 목록을 직접 받아 저장하고, 열린 Agent 세션에 `notifications/tools/list_changed` 를 보냅니다. 도구 이름이 같아도 스키마(`inputSchema` 등)가 바뀌면 바뀐 것으로 봅니다(정규화 JSON 해시).
 - **시간 한도와 취소** — 앱이 응답하지 않으면 Agent에 오류를 돌려주고, 앱에는 `notifications/cancelled` 를 보냅니다.
 - **Web UI 관리**
   - 서버 등록·설정, 앱 토큰과 Agent API 키 발급·폐기

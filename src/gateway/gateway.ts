@@ -8,6 +8,8 @@ import type { JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, RpcId } from 
 import { APP_OFFLINE_HINT, GatewayErrors, isErrorResponse } from './protocol.js';
 import type { CachedList } from '../store.js';
 import { createHash } from 'node:crypto';
+import { LATEST_PROTOCOL_VERSION } from '@modelcontextprotocol/sdk/types.js';
+import { randomId } from '../lib/crypto.js';
 
 interface Presence {
   lastConnectedAt: number | null;
@@ -28,7 +30,26 @@ export interface OfflineErrorBody {
 }
 
 const iso = (t: number | null) => (t == null ? null : new Date(t).toISOString());
-const listHash = (items: unknown) => createHash('sha256').update(JSON.stringify(items ?? null)).digest('hex');
+/** JSON with object keys sorted, so key order never counts as a change. */
+function canonical(v: unknown): unknown {
+  if (Array.isArray(v)) return v.map(canonical);
+  if (v && typeof v === 'object')
+    return Object.fromEntries(Object.keys(v).sort().map((k) => [k, canonical((v as Record<string, unknown>)[k])]));
+  return v;
+}
+const itemKey = (x: unknown) => String((x as { name?: unknown; uri?: unknown; uriTemplate?: unknown })?.name ?? (x as { uri?: unknown })?.uri ?? (x as { uriTemplate?: unknown })?.uriTemplate ?? '');
+/**
+ * Hash of a tools/prompts/resources list over the *whole* items (inputSchema, description,
+ * annotations…), not just names: clients that diff names only would miss a schema change.
+ * Item order and key order are ignored.
+ */
+export function listHash(items: unknown): string {
+  const list = Array.isArray(items) ? [...items].sort((a, b) => itemKey(a).localeCompare(itemKey(b))) : items;
+  return createHash('sha256').update(JSON.stringify(canonical(list ?? null))).digest('hex');
+}
+
+/** Agent label of the gateway's own short session that reads the tool list after the app connects. */
+export const TOOL_CHECK_AGENT_LABEL = 'MCP Gateway (tool check)';
 import { FileRelay, RpcError } from '../files/fileRelay.js';
 
 /** Central registry of app tunnels and agent sessions, plus logging helpers. */
@@ -43,6 +64,8 @@ export class Gateway implements DeviceConnectionHandlers {
   private reaper: NodeJS.Timeout;
   private readonly presence = new Map<string, Presence>();
   private readonly startedAt = Date.now();
+  /** Tunnel sessions of in-flight tool checks → handler for the app's messages. */
+  private readonly probes = new Map<string, (m: JsonRpcMessage) => void>();
   readonly files: FileRelay;
 
   constructor(
@@ -95,7 +118,7 @@ export class Gateway implements DeviceConnectionHandlers {
     this.setPresence(conn.serverId, { lastConnectedAt: conn.connectedAt });
     this.store.markServerConnected(conn.serverId, conn.connectedAt);
     // `hello` is optional: announce the app anyway if it does not identify itself soon.
-    setTimeout(() => this.announceApp(conn), 2000).unref();
+    setTimeout(() => void this.announceApp(conn), 2000).unref();
     const ws = this.waiters.get(conn.serverId);
     if (ws) {
       this.waiters.delete(conn.serverId);
@@ -189,35 +212,105 @@ export class Gateway implements DeviceConnectionHandlers {
 
   // ------------------------------------------------------------------ cached lists / list_changed
   /**
-   * Stores a list the app returned. When the list differs from the cached one, the other open
-   * sessions of the server are told to re-fetch it.
+   * Stores a list the app returned. Returns true (and, unless `notify` is false, tells every open
+   * session of the server to re-fetch) when it differs from the cached list — including a schema
+   * change under an unchanged tool name.
    */
-  saveList(serverId: string, list: CachedList, items: unknown[], from: AgentSession | null): void {
+  saveList(serverId: string, list: CachedList, items: unknown[], notify = true): boolean {
     const row = this.store.getServer(serverId);
-    if (!row) return;
+    if (!row) return false;
     const before = row[list];
     this.store.saveServerList(serverId, list, items);
-    if (before != null && listHash(before) !== listHash(items)) {
-      this.logEvent('info', 'app.list_changed', serverId, `The app's ${list} list changed`, { list });
-      this.notifyListChanged(serverId, [list === 'resourceTemplates' ? 'resources' : list], from);
-    }
+    if (before == null || listHash(before) === listHash(items)) return false;
+    this.logEvent('info', 'app.list_changed', serverId, `The app's ${list} list changed`, {
+      list,
+      before: listHash(before).slice(0, 12),
+      after: listHash(items).slice(0, 12),
+    });
+    if (notify) this.notifyListChanged(serverId, [list === 'resourceTemplates' ? 'resources' : list]);
+    return true;
   }
 
   /** Sends `notifications/<kind>/list_changed` to every initialized agent session of a server. */
-  notifyListChanged(serverId: string, kinds: ('tools' | 'prompts' | 'resources')[], except: AgentSession | null = null): void {
+  notifyListChanged(serverId: string, kinds: ('tools' | 'prompts' | 'resources')[]): void {
     for (const s of this.listSessions())
-      if (s.serverId === serverId && s !== except) for (const k of new Set(kinds)) s.notifyAgent(`notifications/${k}/list_changed`);
+      if (s.serverId === serverId) for (const k of new Set(kinds)) s.notifyAgent(`notifications/${k}/list_changed`);
   }
 
-  /** Once per connection: tell the server's agent sessions that the app (and maybe its tools) came back. */
-  private announceApp(conn: DeviceConnection): void {
+  /**
+   * Once per connection: read the app's current tool list (so the cache — and its hash — is fresh
+   * before anyone asks), then tell the server's agent sessions that the app came back.
+   */
+  private async announceApp(conn: DeviceConnection): Promise<void> {
     if (conn.announced || !conn.isOpen) return;
     conn.announced = true;
+    let changed = false;
+    try {
+      changed = await this.checkTools(conn);
+    } catch (e) {
+      this.logEvent('warn', 'app.tools_check_failed', conn.serverId, `Could not read the app's tool list: ${(e as Error).message}`, {
+        connectionId: conn.id,
+      });
+    }
+    if (!conn.isOpen) return;
     const caps = (this.store.getServer(conn.serverId)?.capabilities ?? {}) as Record<string, unknown>;
     const kinds: ('tools' | 'prompts' | 'resources')[] = ['tools'];
     if (caps.prompts) kinds.push('prompts');
     if (caps.resources) kinds.push('resources');
     this.notifyListChanged(conn.serverId, kinds);
+    this.logEvent('info', 'app.announced', conn.serverId, `Sent list_changed to agent sessions (tools ${changed ? 'changed' : 'unchanged'})`, {
+      connectionId: conn.id,
+      toolsChanged: changed,
+    });
+  }
+
+  /**
+   * Opens a short gateway-owned tunnel session (open → initialize → initialized → tools/list →
+   * close) and stores the handshake and tool list. Returns whether the tool list changed.
+   */
+  private async checkTools(conn: DeviceConnection): Promise<boolean> {
+    const session = `gw-check-${randomId(8)}`;
+    const waiting = new Map<RpcId, (m: JsonRpcMessage) => void>();
+    this.probes.set(session, (m) => {
+      if ('id' in m && m.id !== null && ('result' in m || 'error' in m)) waiting.get(m.id)?.(m);
+      else if ('id' in m && 'method' in m) {
+        // The app asked the agent something (sampling, roots…): there is no agent here.
+        conn.send({ type: 'message', session, message: { jsonrpc: '2.0', id: m.id, error: { code: -32601, message: 'not available during the gateway tool check' } } });
+      }
+    });
+    const call = (id: string, method: string, params: Record<string, unknown>) =>
+      new Promise<Record<string, unknown>>((resolve, reject) => {
+        const t = setTimeout(() => {
+          waiting.delete(id);
+          reject(new Error(`${method} timed out`));
+        }, 10_000);
+        t.unref();
+        waiting.set(id, (m) => {
+          clearTimeout(t);
+          waiting.delete(id);
+          if (isErrorResponse(m)) reject(new Error(`${method}: ${m.error.message}`));
+          else resolve((m as { result: Record<string, unknown> }).result);
+        });
+        if (!conn.send({ type: 'message', session, message: { jsonrpc: '2.0', id, method, params } })) reject(new Error('connection closed'));
+      });
+    conn.sessions.add(session);
+    conn.send({ type: 'open', session, agent: { label: TOOL_CHECK_AGENT_LABEL } });
+    try {
+      const init = await call(`${session}-init`, 'initialize', {
+        protocolVersion: LATEST_PROTOCOL_VERSION,
+        capabilities: {},
+        clientInfo: { name: 'mcp-gateway', version: '1' },
+      });
+      this.store.saveServerHandshake(conn.serverId, init.serverInfo, init.capabilities, init.instructions);
+      conn.send({ type: 'message', session, message: { jsonrpc: '2.0', method: 'notifications/initialized' } });
+      if (!(init.capabilities as Record<string, unknown> | undefined)?.tools) return false;
+      const res = await call(`${session}-tools`, 'tools/list', {});
+      if (!Array.isArray(res.tools) || res.nextCursor) return false;
+      return this.saveList(conn.serverId, 'tools', res.tools, false);
+    } finally {
+      this.probes.delete(session);
+      if (conn.sessions.delete(session)) conn.send({ type: 'close', session, reason: 'tool check done' });
+    }
   }
 
   disconnectToken(tokenId: string, reason: string): void {
@@ -226,6 +319,8 @@ export class Gateway implements DeviceConnectionHandlers {
 
   // DeviceConnectionHandlers
   onMessage(conn: DeviceConnection, session: string, message: JsonRpcMessage, rel?: RpcId): void {
+    const probe = this.probes.get(session);
+    if (probe) return probe(message);
     this.sessionsByTunnelId.get(session)?.fromApp(conn, message, rel);
   }
 
@@ -238,7 +333,7 @@ export class Gateway implements DeviceConnectionHandlers {
       connectionId: conn.id,
       ...conn.info,
     });
-    this.announceApp(conn);
+    void this.announceApp(conn);
     this.publishStatus();
   }
 

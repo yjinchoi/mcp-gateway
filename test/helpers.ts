@@ -42,6 +42,12 @@ export class FakeApp {
   initializeCount = 0;
   /** Tools returned by tools/list; change it to simulate an app update. */
   toolNames = ['echo', 'slow', 'progress', 'ask', 'fail'];
+  /** Extra inputSchema properties for `echo` (simulates a schema change under the same name). */
+  echoProps: Json = {};
+  /** Tunnel sessions the gateway opened for its own tool check (not agent sessions). */
+  checkSessions = new Set<string>();
+  /** tools/list calls from the gateway's tool check. */
+  toolChecks = 0;
   private waiting = new Map<string, (m: Json) => void>();
   private seq = 0;
 
@@ -100,11 +106,12 @@ export class FakeApp {
   }
 
   private onFrame(f: Json) {
-    if (f.type === 'open') this.sessions.add(f.session);
+    if (f.type === 'open') (f.agent?.label === 'MCP Gateway (tool check)' ? this.checkSessions : this.sessions).add(f.session);
     if (f.type === 'close') this.sessions.delete(f.session);
     if (f.type !== 'message') return;
     const m = f.message as Json;
     const s = f.session as string;
+    const check = this.checkSessions.has(s);
     if (m.id !== undefined && ('result' in m || 'error' in m)) {
       this.waiting.get(String(m.id))?.(m);
       return;
@@ -112,7 +119,7 @@ export class FakeApp {
     if (m.id === undefined) return; // notification
     switch (m.method) {
       case 'initialize':
-        this.initializeCount++;
+        if (!check) this.initializeCount++;
         return this.reply(s, m.id, {
           protocolVersion: m.params.protocolVersion,
           capabilities: { tools: {} },
@@ -121,8 +128,12 @@ export class FakeApp {
       case 'ping':
         return this.reply(s, m.id, {});
       case 'tools/list':
+        if (check) this.toolChecks++;
         return this.reply(s, m.id, {
-          tools: this.toolNames.map((name) => ({ name, inputSchema: { type: 'object' } })),
+          tools: this.toolNames.map((name) => ({
+            name,
+            inputSchema: { type: 'object', ...(name === 'echo' ? { properties: this.echoProps } : {}) },
+          })),
         });
       case 'tools/call': {
         const name = m.params.name;

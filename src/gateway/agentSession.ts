@@ -305,7 +305,7 @@ export class AgentSession {
         const items = (msg as { result: Record<string, unknown> }).result[field];
         // Only single-page lists are cached; a paginated list cannot be served whole offline.
         if (Array.isArray(items) && !(msg as { result: Record<string, unknown> }).result.nextCursor)
-          this.gw.saveList(this.serverId, list, items, this);
+          this.gw.saveList(this.serverId, list, items);
       }
       this.finishPending(key, msg, isErrorResponse(msg) ? 'error' : 'ok');
       if (p.request.method === 'initialize' && isErrorResponse(msg)) this.closeSoon();
