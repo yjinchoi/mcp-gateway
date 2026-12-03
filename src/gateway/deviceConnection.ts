@@ -25,6 +25,8 @@ export class DeviceConnection {
   framesIn = 0;
   framesOut = 0;
   closed = false;
+  /** list_changed was already sent to agent sessions for this connection. */
+  announced = false;
   /** Sessions currently opened on this connection. */
   readonly sessions = new Set<string>();
   private alive = true;

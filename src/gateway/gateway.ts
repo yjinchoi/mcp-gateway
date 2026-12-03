@@ -5,7 +5,30 @@ import { createRedactor, serializeForLog } from '../lib/redact.js';
 import type { AgentSession } from './agentSession.js';
 import type { DeviceConnection, DeviceConnectionHandlers } from './deviceConnection.js';
 import type { JsonRpcMessage, JsonRpcNotification, JsonRpcRequest, RpcId } from './protocol.js';
-import { isErrorResponse } from './protocol.js';
+import { APP_OFFLINE_HINT, GatewayErrors, isErrorResponse } from './protocol.js';
+import type { CachedList } from '../store.js';
+import { createHash } from 'node:crypto';
+
+interface Presence {
+  lastConnectedAt: number | null;
+  lastDisconnectedAt: number | null;
+  lastDisconnectReason: string | null;
+}
+
+export interface OfflineErrorBody {
+  code: number;
+  message: string;
+  data: {
+    lastConnectedAt: string | null;
+    lastDisconnectedAt: string | null;
+    lastDisconnectReason: string | null;
+    hint: string;
+    hintKo: string;
+  };
+}
+
+const iso = (t: number | null) => (t == null ? null : new Date(t).toISOString());
+const listHash = (items: unknown) => createHash('sha256').update(JSON.stringify(items ?? null)).digest('hex');
 import { FileRelay, RpcError } from '../files/fileRelay.js';
 
 /** Central registry of app tunnels and agent sessions, plus logging helpers. */
@@ -18,6 +41,8 @@ export class Gateway implements DeviceConnectionHandlers {
   private readonly redact: (v: unknown) => unknown;
   private readonly buckets = new Map<string, { tokens: number; at: number }>();
   private reaper: NodeJS.Timeout;
+  private readonly presence = new Map<string, Presence>();
+  private readonly startedAt = Date.now();
   readonly files: FileRelay;
 
   constructor(
@@ -67,6 +92,10 @@ export class Gateway implements DeviceConnectionHandlers {
       connectionId: conn.id,
       tokenId: conn.tokenId,
     });
+    this.setPresence(conn.serverId, { lastConnectedAt: conn.connectedAt });
+    this.store.markServerConnected(conn.serverId, conn.connectedAt);
+    // `hello` is optional: announce the app anyway if it does not identify itself soon.
+    setTimeout(() => this.announceApp(conn), 2000).unref();
     const ws = this.waiters.get(conn.serverId);
     if (ws) {
       this.waiters.delete(conn.serverId);
@@ -107,6 +136,90 @@ export class Gateway implements DeviceConnectionHandlers {
     });
   }
 
+  // ------------------------------------------------------------------ presence
+  private getPresence(serverId: string): Presence {
+    let p = this.presence.get(serverId);
+    if (!p) {
+      const row = this.store.getServer(serverId);
+      p = {
+        lastConnectedAt: row?.lastConnectedAt ?? null,
+        lastDisconnectedAt: row?.lastDisconnectedAt ?? null,
+        lastDisconnectReason: row?.lastDisconnectReason ?? null,
+      };
+      this.presence.set(serverId, p);
+    }
+    return p;
+  }
+
+  private setPresence(serverId: string, patch: Partial<Presence>): void {
+    Object.assign(this.getPresence(serverId), patch);
+  }
+
+  /**
+   * How long a request should wait for the app. Zero unless the app is *reconnecting*: it
+   * dropped (or the gateway restarted) within `reconnectGraceMs`. Then at most `waitForDeviceMs`.
+   */
+  connectionWaitMs(serverId: string): number {
+    const p = this.getPresence(serverId);
+    const since = Math.max(p.lastDisconnectedAt ?? 0, this.startedAt);
+    if (Date.now() - since > this.config.reconnectGraceMs) return 0;
+    const cfg = this.serverConfig(serverId);
+    return Math.min(cfg?.waitForDeviceMs ?? this.config.defaultWaitForDeviceMs, 10_000);
+  }
+
+  /** `-32010` with when the app was last seen and how to bring it back. */
+  offlineError(serverId: string): OfflineErrorBody {
+    const p = this.getPresence(serverId);
+    // Connected but never saw a disconnect: the gateway went down while the app was connected.
+    const reason =
+      p.lastConnectedAt && (!p.lastDisconnectedAt || p.lastDisconnectedAt < p.lastConnectedAt) ? 'gateway restarted' : p.lastDisconnectReason;
+    const last = p.lastConnectedAt ? `last connected ${iso(p.lastConnectedAt)}` : 'the app has never connected';
+    return {
+      code: GatewayErrors.APP_OFFLINE.code,
+      message: `${GatewayErrors.APP_OFFLINE.message} (${last}). ${APP_OFFLINE_HINT.en}`,
+      data: {
+        lastConnectedAt: iso(p.lastConnectedAt),
+        lastDisconnectedAt: iso(p.lastDisconnectedAt),
+        lastDisconnectReason: reason ?? null,
+        hint: APP_OFFLINE_HINT.en,
+        hintKo: APP_OFFLINE_HINT.ko,
+      },
+    };
+  }
+
+  // ------------------------------------------------------------------ cached lists / list_changed
+  /**
+   * Stores a list the app returned. When the list differs from the cached one, the other open
+   * sessions of the server are told to re-fetch it.
+   */
+  saveList(serverId: string, list: CachedList, items: unknown[], from: AgentSession | null): void {
+    const row = this.store.getServer(serverId);
+    if (!row) return;
+    const before = row[list];
+    this.store.saveServerList(serverId, list, items);
+    if (before != null && listHash(before) !== listHash(items)) {
+      this.logEvent('info', 'app.list_changed', serverId, `The app's ${list} list changed`, { list });
+      this.notifyListChanged(serverId, [list === 'resourceTemplates' ? 'resources' : list], from);
+    }
+  }
+
+  /** Sends `notifications/<kind>/list_changed` to every initialized agent session of a server. */
+  notifyListChanged(serverId: string, kinds: ('tools' | 'prompts' | 'resources')[], except: AgentSession | null = null): void {
+    for (const s of this.listSessions())
+      if (s.serverId === serverId && s !== except) for (const k of new Set(kinds)) s.notifyAgent(`notifications/${k}/list_changed`);
+  }
+
+  /** Once per connection: tell the server's agent sessions that the app (and maybe its tools) came back. */
+  private announceApp(conn: DeviceConnection): void {
+    if (conn.announced || !conn.isOpen) return;
+    conn.announced = true;
+    const caps = (this.store.getServer(conn.serverId)?.capabilities ?? {}) as Record<string, unknown>;
+    const kinds: ('tools' | 'prompts' | 'resources')[] = ['tools'];
+    if (caps.prompts) kinds.push('prompts');
+    if (caps.resources) kinds.push('resources');
+    this.notifyListChanged(conn.serverId, kinds);
+  }
+
   disconnectToken(tokenId: string, reason: string): void {
     for (const c of this.connections.values()) if (c.tokenId === tokenId) c.close(4401, reason);
   }
@@ -125,6 +238,7 @@ export class Gateway implements DeviceConnectionHandlers {
       connectionId: conn.id,
       ...conn.info,
     });
+    this.announceApp(conn);
     this.publishStatus();
   }
 
@@ -132,6 +246,14 @@ export class Gateway implements DeviceConnectionHandlers {
     this.connections.delete(conn.id);
     for (const tid of conn.sessions) this.sessionsByTunnelId.get(tid)?.onConnectionLost(conn);
     conn.sessions.clear();
+    const at = Date.now();
+    const why = `code ${code}${reason ? `: ${reason}` : ''}`;
+    this.setPresence(conn.serverId, { lastDisconnectedAt: at, lastDisconnectReason: why });
+    try {
+      this.store.markServerDisconnected(conn.serverId, at, why);
+    } catch {
+      /* database already closed during shutdown */
+    }
     this.logEvent('info', 'app.disconnected', conn.serverId, `App disconnected (code ${code}${reason ? `: ${reason}` : ''})`, {
       connectionId: conn.id,
       durationMs: Date.now() - conn.connectedAt,

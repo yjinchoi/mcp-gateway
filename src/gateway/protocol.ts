@@ -79,6 +79,22 @@ export const GatewayErrors = {
   RESUME_FAILED: { code: -32014, message: 'Failed to re-initialize the session on the reconnected app' },
 } as const;
 
+/** Shown to agents (and relayed to users) when the app is not connected. */
+export const APP_OFFLINE_HINT = {
+  en: 'Open the app on your phone and keep the screen on. Turn on the connection in Settings > AI agent connection.',
+  ko: '휴대폰에서 앱을 열어 화면을 켜 두세요. 설정 > AI 에이전트 연결에서 연결을 켜세요.',
+} as const;
+
+/** List methods the gateway answers from its cache while the app is offline. */
+export const CACHED_LIST_METHODS = {
+  'tools/list': { list: 'tools', key: 'tools' },
+  'prompts/list': { list: 'prompts', key: 'prompts' },
+  'resources/list': { list: 'resources', key: 'resources' },
+  'resources/templates/list': { list: 'resourceTemplates', key: 'resourceTemplates' },
+} as const;
+export type CachedListMethod = keyof typeof CACHED_LIST_METHODS;
+export const isCachedListMethod = (m: string): m is CachedListMethod => Object.hasOwn(CACHED_LIST_METHODS, m);
+
 const sessionId = z.string().min(1).max(128);
 
 export const AppFrameSchema = z.discriminatedUnion('type', [

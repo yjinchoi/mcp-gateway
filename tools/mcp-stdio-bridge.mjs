@@ -13,11 +13,25 @@
  *   }
  *
  * Behaviour: newline-delimited JSON-RPC on stdin/stdout; POST per message (JSON or SSE replies);
- * a background GET stream for server-initiated messages; transparent re-initialize when the
- * gateway reports the session as gone (HTTP 404); DELETE of the session on exit.
+ * a background GET stream for server-initiated messages (reconnected when it drops); transparent
+ * re-initialize when the gateway reports the session as gone (HTTP 404); DELETE of the session on exit.
+ *
+ * The bridge never lets a temporarily unreachable gateway fail the client's start-up: initialize is
+ * retried with backoff and, if the gateway is still down, answered from the last handshake cached on
+ * disk (or a minimal one). Tool lists are answered from that cache too, other requests fail with a
+ * clear error, and once the gateway is back the client gets notifications/tools/list_changed.
+ * `-32010` (app not connected) errors are passed through with a reconnect hint added.
+ *
+ * Optional environment: MCP_BRIDGE_CACHE_DIR (default ~/.cache/mcp-gateway-bridge),
+ * MCP_BRIDGE_RETRY_MS (first retry delay, default 500), MCP_BRIDGE_INIT_ATTEMPTS (default 4),
+ * MCP_BRIDGE_DEBUG=1.
  * Requires Node.js 18+. Logs go to stderr.
  */
 import readline from 'node:readline';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 const url = process.argv[2];
 const key = process.env.MCP_GATEWAY_KEY || process.env.MCP_API_KEY;
@@ -37,6 +51,65 @@ let initRequest = null; // replayed when the gateway forgets the session
 let initializedSent = false;
 let getStream = null;
 let closing = false;
+let online = false; // holds a gateway session
+let connecting = null; // in-flight (re)initialize with the gateway
+let reconnectLoop = null;
+const pendingMethods = new Map(); // client request id -> method (to cache list replies)
+
+const RETRY_MS = Math.max(10, Number(process.env.MCP_BRIDGE_RETRY_MS) || 500);
+const INIT_ATTEMPTS = Math.max(1, Number(process.env.MCP_BRIDGE_INIT_ATTEMPTS) || 4);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+const OFFLINE_CODE = -32010;
+const OFFLINE_HINT =
+  'Open the app on your phone and keep the screen on; turn on Settings > AI agent connection. ' +
+  '/ 휴대폰에서 앱을 열어 화면을 켜 두세요. 설정 > AI 에이전트 연결에서 연결을 켜세요.';
+
+// ---------------------------------------------------------------- on-disk cache (per URL)
+const LIST_FIELDS = { 'tools/list': 'tools', 'prompts/list': 'prompts', 'resources/list': 'resources', 'resources/templates/list': 'resourceTemplates' };
+const cacheFile = (() => {
+  const dir = process.env.MCP_BRIDGE_CACHE_DIR || path.join(process.env.XDG_CACHE_HOME || path.join(os.homedir(), '.cache'), 'mcp-gateway-bridge');
+  return path.join(dir, `${crypto.createHash('sha256').update(url).digest('hex').slice(0, 16)}.json`);
+})();
+let cache = {};
+try {
+  cache = JSON.parse(fs.readFileSync(cacheFile, 'utf8')) || {};
+} catch {
+  /* no cache yet */
+}
+function saveCache() {
+  try {
+    fs.mkdirSync(path.dirname(cacheFile), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(cacheFile, JSON.stringify(cache), { mode: 0o600 });
+  } catch (e) {
+    if (process.env.MCP_BRIDGE_DEBUG) log(`cache not saved: ${e.message}`);
+  }
+}
+
+/** Errors worth retrying: network failures, 5xx, 429. Auth/config problems (4xx) are not. */
+class HttpError extends Error {
+  constructor(message, status) {
+    super(message);
+    this.status = status;
+  }
+}
+const transient = (e) => !(e instanceof HttpError) || e.status === 429 || e.status >= 500;
+
+function withListChanged(caps) {
+  const c = { ...(caps || {}) };
+  c.tools = { ...(c.tools || {}), listChanged: true };
+  for (const k of ['prompts', 'resources']) if (c[k] && typeof c[k] === 'object') c[k] = { ...c[k], listChanged: true };
+  return c;
+}
+
+/** Tells the client to re-fetch lists (after the gateway came back or a stream gap). */
+function announceListChanged() {
+  if (!initializedSent) return;
+  out({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+  const caps = cache.initialize?.capabilities || {};
+  if (caps.prompts) out({ jsonrpc: '2.0', method: 'notifications/prompts/list_changed' });
+  if (caps.resources) out({ jsonrpc: '2.0', method: 'notifications/resources/list_changed' });
+}
 
 function headers(extra = {}) {
   const h = {
@@ -78,11 +151,22 @@ async function readSse(body, onMessage) {
 }
 
 function deliver(msg) {
-  if (Array.isArray(msg)) msg.forEach(deliver);
-  else {
-    if (msg && msg.id === initRequest?.id && msg.result?.protocolVersion) protocolVersion = msg.result.protocolVersion;
-    out(msg);
+  if (Array.isArray(msg)) return msg.forEach(deliver);
+  if (msg && msg.id !== undefined && (msg.result !== undefined || msg.error !== undefined) && !msg.method) {
+    const method = pendingMethods.get(msg.id);
+    pendingMethods.delete(msg.id);
+    const field = LIST_FIELDS[method];
+    if (field && Array.isArray(msg.result?.[field]) && !msg.result.nextCursor) {
+      cache.lists = { ...(cache.lists || {}), [method]: msg.result[field] };
+      saveCache();
+    }
+    if (msg.error?.code === OFFLINE_CODE && !String(msg.error.message).includes('휴대폰')) {
+      // The gateway's message already carries the English hint; add the Korean one (or both).
+      const hint = msg.error.data?.hintKo ?? OFFLINE_HINT;
+      msg = { ...msg, error: { ...msg.error, message: `${msg.error.message} / ${hint}` } };
+    }
   }
+  out(msg);
 }
 
 async function post(msg, { replay = false } = {}) {
@@ -107,30 +191,114 @@ async function post(msg, { replay = false } = {}) {
     } catch {
       /* keep the status text */
     }
-    throw new Error(detail);
+    throw new HttpError(detail, res.status);
   }
   if (type.includes('text/event-stream')) await readSse(res.body, deliver);
   else if (type.includes('json')) deliver(await res.json());
 }
 
-/** Replays the client's initialize (+ initialized) to obtain a fresh session, swallowing the reply. */
-async function reinitialize() {
+/**
+ * Opens a gateway session with the client's initialize and returns the initialize result.
+ * The client never sees this reply directly; it gets either it or a cached one from handle().
+ */
+async function openSession(req) {
   sessionId = null;
   protocolVersion = null;
   stopGetStream();
-  const req = { ...initRequest, id: `bridge-reinit-${Date.now()}` };
-  const res = await fetch(url, { method: 'POST', headers: headers(), body: JSON.stringify(req) });
-  const sid = res.headers.get('mcp-session-id');
-  if (!res.ok || !sid) throw new Error(`re-initialize failed: HTTP ${res.status}`);
-  sessionId = sid;
+  const res = await fetch(url, { method: 'POST', headers: headers(), body: JSON.stringify(req), signal: AbortSignal.timeout(30_000) });
   const type = res.headers.get('content-type') || '';
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`;
+    try {
+      const body = type.includes('json') ? await res.json() : null;
+      if (body?.error?.message) detail = `${body.error.message} (HTTP ${res.status})`;
+    } catch {
+      /* keep the status text */
+    }
+    throw new HttpError(detail, res.status);
+  }
+  let reply = null;
   const take = (m) => {
-    if (m?.result?.protocolVersion) protocolVersion = m.result.protocolVersion;
+    if (Array.isArray(m)) return m.forEach(take);
+    if (m?.id === req.id) reply = m;
+    else deliver(m);
   };
   if (type.includes('text/event-stream')) await readSse(res.body, take);
   else take(await res.json());
-  if (initializedSent) await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, { replay: true });
-  startGetStream();
+  if (!reply) throw new Error('gateway sent no initialize reply');
+  if (reply.error) throw new HttpError(reply.error.message, reply.error.code === -32001 ? 401 : 502);
+  const sid = res.headers.get('mcp-session-id');
+  if (!sid) throw new Error('gateway sent no session id');
+  sessionId = sid;
+  protocolVersion = reply.result?.protocolVersion ?? null;
+  online = true;
+  cache.initialize = { serverInfo: reply.result?.serverInfo, capabilities: reply.result?.capabilities, instructions: reply.result?.instructions };
+  saveCache();
+  if (initializedSent) {
+    await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, { replay: true });
+    startGetStream();
+  }
+  return reply.result;
+}
+
+/** One shared attempt to (re)open the gateway session with the client's initialize. */
+function connect() {
+  connecting ??= openSession({ ...initRequest, id: `bridge-init-${Date.now()}` }).finally(() => {
+    connecting = null;
+  });
+  return connecting;
+}
+
+/** Replays the client's initialize (+ initialized) to obtain a fresh session. */
+async function reinitialize() {
+  online = false;
+  await connect();
+  announceListChanged();
+}
+
+/** Lost the gateway: keep answering from the cache and retry in the background. */
+function goOffline(why) {
+  if (online) log(`gateway unavailable (${why}); retrying in the background`);
+  online = false;
+  sessionId = null;
+  stopGetStream();
+  reconnectLoop ??= (async () => {
+    let delay = RETRY_MS;
+    while (!online && !closing) {
+      await sleep(delay);
+      if (online || closing) break;
+      try {
+        await connect();
+        log('gateway reachable again');
+        announceListChanged();
+        break;
+      } catch (e) {
+        if (!transient(e)) log(`reconnect failed: ${e.message}`);
+        delay = Math.min(delay * 2, 30_000);
+      }
+    }
+  })().finally(() => {
+    reconnectLoop = null;
+  });
+}
+
+/** Replies the bridge can give without the gateway (cache), or null. */
+function offlineReply(msg) {
+  if (msg.method === 'ping') return {};
+  const field = LIST_FIELDS[msg.method];
+  if (field && !msg.params?.cursor) return { [field]: cache.lists?.[msg.method] ?? [] };
+  return null;
+}
+
+function initializeResult(fromGateway) {
+  const requested = initRequest?.params?.protocolVersion;
+  const c = fromGateway ?? cache.initialize ?? {};
+  return {
+    protocolVersion: fromGateway?.protocolVersion ?? (typeof requested === 'string' ? requested : '2025-06-18'),
+    capabilities: withListChanged(c.capabilities),
+    serverInfo: c.serverInfo ?? { name: 'mcp-gateway-bridge', version: '0.0.0' },
+    ...(c.instructions ? { instructions: c.instructions } : {}),
+  };
 }
 
 function stopGetStream() {
@@ -138,42 +306,99 @@ function stopGetStream() {
   getStream = null;
 }
 
-/** Long-lived GET stream for server-initiated requests/notifications (sampling, list_changed, …). */
+/**
+ * Long-lived GET stream for server-initiated requests/notifications (sampling, list_changed, …).
+ * Reconnects when it drops; after a gap the client is told to re-fetch lists, since a
+ * list_changed may have been missed.
+ */
 function startGetStream() {
   if (getStream || !sessionId || closing) return;
   const ctrl = new AbortController();
   getStream = ctrl;
   (async () => {
-    let delay = 1000;
+    let delay = RETRY_MS;
+    let gap = false;
     while (!ctrl.signal.aborted && !closing) {
       try {
         const res = await fetch(url, { method: 'GET', headers: headers({ accept: 'text/event-stream', 'content-type': undefined }), signal: ctrl.signal });
         if (res.status === 405) return; // server does not offer a standalone stream
+        if (res.status === 404) {
+          // The gateway forgot the session (restart, idle expiry): open a new one.
+          if (getStream === ctrl) getStream = null;
+          reinitialize().catch((e) => goOffline(e.message));
+          return;
+        }
         if (res.ok && res.body) {
-          delay = 1000;
+          delay = RETRY_MS;
+          if (gap) announceListChanged();
           await readSse(res.body, deliver);
-        } else if (res.status === 404) return; // session gone; the next POST re-initializes
+        }
       } catch {
         if (ctrl.signal.aborted) return;
       }
-      await new Promise((r) => setTimeout(r, delay));
+      gap = true;
+      await sleep(delay);
       delay = Math.min(delay * 2, 30_000);
     }
   })();
 }
 
+async function handleInitialize(msg) {
+  initRequest = msg;
+  let delay = RETRY_MS;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      const result = await connect();
+      return out({ jsonrpc: '2.0', id: msg.id, result: initializeResult(result) });
+    } catch (e) {
+      if (!transient(e)) {
+        log(`initialize failed: ${e.message}`);
+        return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: `mcp-stdio-bridge: ${e.message}` } });
+      }
+      if (attempt >= INIT_ATTEMPTS) {
+        log(`gateway unreachable (${e.message}); starting with the ${cache.initialize ? 'cached' : 'minimal'} handshake`);
+        out({ jsonrpc: '2.0', id: msg.id, result: initializeResult(null) });
+        return goOffline(e.message);
+      }
+      await sleep(delay);
+      delay *= 2;
+    }
+  }
+}
+
 async function handle(msg) {
-  if (msg?.method === 'initialize') initRequest = msg;
+  if (msg?.method === 'initialize') return handleInitialize(msg);
+  const isRequest = msg && msg.id !== undefined && typeof msg.method === 'string';
+  if (msg?.method === 'notifications/initialized') {
+    initializedSent = true;
+    if (!online) return;
+  }
+  if (!online && initRequest) {
+    // Try once right away (the gateway may be back), then fall back to the cache.
+    try {
+      await (connecting ?? connect());
+      announceListChanged();
+    } catch (e) {
+      if (!transient(e)) log(`gateway rejected the bridge: ${e.message}`);
+      goOffline(e.message);
+      if (!isRequest) return;
+      const result = offlineReply(msg);
+      if (result) return out({ jsonrpc: '2.0', id: msg.id, result });
+      return out({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: `mcp-stdio-bridge: MCP Gateway unreachable (${e.message}); retrying in the background` } });
+    }
+  }
+  if (isRequest) pendingMethods.set(msg.id, msg.method);
   try {
     await post(msg);
-    if (msg?.method === 'notifications/initialized') {
-      initializedSent = true;
-      startGetStream();
-    }
+    if (msg?.method === 'notifications/initialized') startGetStream();
   } catch (e) {
+    pendingMethods.delete(msg?.id);
     log(`request failed: ${e.message}`);
-    if (msg && msg.id !== undefined && msg.method)
-      out({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: `mcp-stdio-bridge: ${e.message}` } });
+    if (transient(e) && !(e instanceof HttpError)) goOffline(e.message);
+    if (!isRequest) return;
+    const result = transient(e) && !(e instanceof HttpError) ? offlineReply(msg) : null;
+    if (result) return out({ jsonrpc: '2.0', id: msg.id, result });
+    out({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: `mcp-stdio-bridge: ${e.message}` } });
   }
 }
 

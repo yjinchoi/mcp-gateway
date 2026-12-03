@@ -146,6 +146,16 @@ const MIGRATIONS: string[] = [
   CREATE INDEX files_server ON files(server_id, state);
   CREATE INDEX files_expiry ON files(state, expires_at);
   `,
+  // 3: answering agents while the app is offline (cached handshake/lists) and app presence
+  `
+  ALTER TABLE servers ADD COLUMN instructions TEXT;
+  ALTER TABLE servers ADD COLUMN prompts TEXT;
+  ALTER TABLE servers ADD COLUMN resources TEXT;
+  ALTER TABLE servers ADD COLUMN resource_templates TEXT;
+  ALTER TABLE servers ADD COLUMN last_connected_at INTEGER;
+  ALTER TABLE servers ADD COLUMN last_disconnected_at INTEGER;
+  ALTER TABLE servers ADD COLUMN last_disconnect_reason TEXT;
+  `,
 ];
 
 /** Explains the most common deployment mistake: a data directory the process cannot write. */

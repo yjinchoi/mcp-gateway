@@ -15,8 +15,9 @@
 | R9 | 보안 | 아래 7절. |
 
 ### iOS 특성에서 나온 추가 요구
-- **앱은 자주 끊긴다** — 백그라운드 전환, 셀룰러↔Wi-Fi 전환, 앱 종료 때문이다. 그래서 Agent 세션을 앱 연결과 분리해 두고, 재접속하면 `initialize` 를 재생해 세션을 복구한다. 짧게 끊긴 동안 들어온 요청은 재접속을 기다린다(`waitForDeviceMs`).
-- **앱이 꺼져 있을 수 있다** — 이때는 명확한 오류(`-32010 app offline`)를 바로 돌려준다. Agent가 무한정 기다리지 않는다.
+- **앱은 자주 끊긴다** — 백그라운드 전환, 셀룰러↔Wi-Fi 전환, 앱 종료 때문이다. 그래서 Agent 세션을 앱 연결과 분리해 두고, 재접속하면 `initialize` 를 재생해 세션을 복구한다. 방금(15초 안에) 끊긴 동안 들어온 요청만 재접속을 기다린다(`waitForDeviceMs`, 최대 10초).
+- **앱이 꺼져 있을 수 있다** — 이때는 명확한 오류(`-32010 app offline`, 마지막 연결 시각 · 재연결 안내 포함)를 바로 돌려준다. Agent가 무한정 기다리지 않는다.
+- **클라이언트는 시작 실패를 다시 시도하지 않는다** — Claude Desktop은 `initialize` 가 실패한 서버를 `failed` 로 두고 다시 연결하지 않는다. 그래서 앱이 없을 때도 `initialize` · 목록 요청은 앱이 마지막으로 보낸 값으로 답하고(`listChanged: true`), 앱이 돌아오거나 목록이 바뀌면 `notifications/tools/list_changed` 로 알린다. stdio 브리지도 Gateway가 잠시 안 보이면 로컬 캐시로 시작하고 뒤에서 다시 붙는다.
 
 ## 2. 구성 요소
 
@@ -70,7 +71,7 @@ WebSocket 텍스트 프레임이고 JSON이다. 인증은 업그레이드 요청
 Agent ─initialize─▶ Gateway ─open + initialize─▶ App(conn#1)
                      (initialize 요청 보관)
 App(conn#1) 끊김 ──▶ 처리 중 요청은 -32012 로 실패, 세션은 유지
-Agent ─tools/call─▶ Gateway ─(앱 재접속 대기 ≤ waitForDeviceMs)─▶ App(conn#2)
+Agent ─tools/call─▶ Gateway ─(15초 안에 끊겼으면 재접속 대기 ≤ waitForDeviceMs, 아니면 바로 -32010)─▶ App(conn#2)
                      open → initialize 재생(응답은 삼킴) → notifications/initialized → tools/call
 ```
 
@@ -83,7 +84,7 @@ Agent ─tools/call─▶ Gateway ─(앱 재접속 대기 ≤ waitForDeviceMs)�
 
 | 코드 | 의미 |
 |---|---|
-| -32010 | 앱이 연결되어 있지 않음 (대기 시간 안에 재접속 없음) |
+| -32010 | 앱이 연결되어 있지 않음 (바로 반환, `data` 에 마지막 연결 시각 · 안내) |
 | -32011 | 앱 응답 시간 초과 (앱에는 `notifications/cancelled` 전송) |
 | -32012 | 응답 전에 앱 연결이 끊김 |
 | -32013 | Gateway가 세션을 닫음 |

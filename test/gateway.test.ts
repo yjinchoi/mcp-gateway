@@ -50,8 +50,11 @@ describe('MCP relay', () => {
     await expect(new FakeApp(wsBase, 'mgw_app_wrong').connect()).rejects.toThrow('401');
   });
 
-  it('fails initialize fast when the app is offline', async () => {
-    await expect(connectAgent(base, 'notes', key)).rejects.toThrow(/not connected/);
+  it('initializes without the app but fails tool calls at once with -32010', async () => {
+    const { client } = await connectAgent(base, 'notes', key);
+    expect(client.getServerCapabilities()?.tools?.listChanged).toBe(true);
+    await expect(client.callTool({ name: 'echo', arguments: {} })).rejects.toThrow(/not connected/);
+    await client.close();
   });
 
   it('relays initialize, tools/list and tools/call to the app', async () => {
@@ -67,7 +70,7 @@ describe('MCP relay', () => {
 
     // Logged, with secrets redacted and tool name extracted.
     rt.log.flush();
-    const row = rt.db.prepare("SELECT * FROM traffic WHERE tool = 'echo'").get() as Record<string, unknown>;
+    const row = rt.db.prepare("SELECT * FROM traffic WHERE tool = 'echo' AND connection_id IS NOT NULL").get() as Record<string, unknown>;
     expect(row.status).toBe('ok');
     expect(row.request_body).toContain('[REDACTED]');
     expect(row.request_body).not.toContain('hunter2');

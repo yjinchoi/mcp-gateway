@@ -25,6 +25,8 @@ export interface Config {
   logMaxRows: number;
   defaultRequestTimeoutMs: number;
   defaultWaitForDeviceMs: number;
+  /** An app that disconnected (or a gateway that started) less than this long ago counts as "reconnecting". */
+  reconnectGraceMs: number;
   sessionIdleTimeoutMs: number;
   mcpBodyLimitBytes: number;
   tunnelMaxPayloadBytes: number;
@@ -97,7 +99,9 @@ export function loadConfig(): Config {
     logRetentionDays: int('LOG_RETENTION_DAYS', 14, 1),
     logMaxRows: int('LOG_MAX_ROWS', 500_000, 1000),
     defaultRequestTimeoutMs: int('REQUEST_TIMEOUT_MS', 60_000, 1000),
-    defaultWaitForDeviceMs: int('WAIT_FOR_DEVICE_MS', 10_000, 0),
+    // Only used while the app is reconnecting (see reconnectGraceMs); capped at 10 s.
+    defaultWaitForDeviceMs: Math.min(int('WAIT_FOR_DEVICE_MS', 10_000, 0), 10_000),
+    reconnectGraceMs: int('RECONNECT_GRACE_MS', 15_000, 0),
     sessionIdleTimeoutMs: int('SESSION_IDLE_TIMEOUT_MS', 60 * 60_000, 60_000),
     mcpBodyLimitBytes: int('MCP_BODY_LIMIT_BYTES', 4 * 1024 * 1024, 1024),
     tunnelMaxPayloadBytes: int('TUNNEL_MAX_PAYLOAD_BYTES', 16 * 1024 * 1024, 1024),

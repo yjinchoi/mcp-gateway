@@ -16,6 +16,14 @@ export interface ServerRow {
   capabilities: unknown;
   tools: unknown[] | null;
   toolsUpdatedAt: number | null;
+  /** `instructions` from the app's last initialize result. */
+  instructions: string | null;
+  prompts: unknown[] | null;
+  resources: unknown[] | null;
+  resourceTemplates: unknown[] | null;
+  lastConnectedAt: number | null;
+  lastDisconnectedAt: number | null;
+  lastDisconnectReason: string | null;
   createdAt: number;
   updatedAt: number;
 }
@@ -54,6 +62,12 @@ export interface UserRow {
   lastLoginAt: number | null;
 }
 
+/** Upper bound for waiting on an app that is reconnecting (see Gateway.connectionWaitMs). */
+export const MAX_WAIT_FOR_DEVICE_MS = 10_000;
+
+/** Lists the gateway caches so it can answer agents while the app is offline. */
+export type CachedList = 'tools' | 'prompts' | 'resources' | 'resourceTemplates';
+
 const json = (v: string | null): unknown => (v == null ? null : JSON.parse(v));
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -65,7 +79,8 @@ function mapServer(r: any): ServerRow {
     description: r.description,
     enabled: !!r.enabled,
     requestTimeoutMs: r.request_timeout_ms,
-    waitForDeviceMs: r.wait_for_device_ms,
+    // Older versions allowed up to 120 s; the wait now only covers a brief reconnect (≤ 10 s).
+    waitForDeviceMs: r.wait_for_device_ms == null ? null : Math.min(r.wait_for_device_ms, MAX_WAIT_FOR_DEVICE_MS),
     logPayloads: !!r.log_payloads,
     maxLoggedPayloadBytes: r.max_logged_payload_bytes,
     filesRequireApiKey: !!r.files_require_api_key,
@@ -73,6 +88,13 @@ function mapServer(r: any): ServerRow {
     capabilities: json(r.capabilities),
     tools: json(r.tools) as unknown[] | null,
     toolsUpdatedAt: r.tools_updated_at,
+    instructions: r.instructions ?? null,
+    prompts: json(r.prompts) as unknown[] | null,
+    resources: json(r.resources) as unknown[] | null,
+    resourceTemplates: json(r.resource_templates) as unknown[] | null,
+    lastConnectedAt: r.last_connected_at ?? null,
+    lastDisconnectedAt: r.last_disconnected_at ?? null,
+    lastDisconnectReason: r.last_disconnect_reason ?? null,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   };
@@ -189,16 +211,37 @@ export class Store {
     return this.db.prepare('DELETE FROM servers WHERE id = ?').run(id).changes > 0;
   }
 
-  saveServerHandshake(id: string, serverInfo: unknown, capabilities: unknown): void {
+  saveServerHandshake(id: string, serverInfo: unknown, capabilities: unknown, instructions?: unknown): void {
     this.db
-      .prepare('UPDATE servers SET server_info = ?, capabilities = ? WHERE id = ?')
-      .run(JSON.stringify(serverInfo ?? null), JSON.stringify(capabilities ?? null), id);
+      .prepare('UPDATE servers SET server_info = ?, capabilities = ?, instructions = ? WHERE id = ?')
+      .run(
+        JSON.stringify(serverInfo ?? null),
+        JSON.stringify(capabilities ?? null),
+        typeof instructions === 'string' ? instructions : null,
+        id,
+      );
   }
 
   saveServerTools(id: string, tools: unknown[]): void {
     this.db
       .prepare('UPDATE servers SET tools = ?, tools_updated_at = ? WHERE id = ?')
       .run(JSON.stringify(tools), Date.now(), id);
+  }
+
+  saveServerList(id: string, list: CachedList, items: unknown[]): void {
+    if (list === 'tools') return this.saveServerTools(id, items);
+    const col = { prompts: 'prompts', resources: 'resources', resourceTemplates: 'resource_templates' }[list];
+    this.db.prepare(`UPDATE servers SET ${col} = ? WHERE id = ?`).run(JSON.stringify(items), id);
+  }
+
+  markServerConnected(id: string, at: number): void {
+    this.db.prepare('UPDATE servers SET last_connected_at = ? WHERE id = ?').run(at, id);
+  }
+
+  markServerDisconnected(id: string, at: number, reason: string): void {
+    this.db
+      .prepare('UPDATE servers SET last_disconnected_at = ?, last_disconnect_reason = ? WHERE id = ?')
+      .run(at, reason.slice(0, 200), id);
   }
 
   // ---------- app tokens ----------

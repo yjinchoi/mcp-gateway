@@ -346,7 +346,7 @@ Agent                            Gateway                                 App
 앱 연결이 끊겨도 Agent 세션은 **끝나지 않습니다**. 끊기는 이유는 백그라운드 전환, 네트워크 변경, 앱 재시작 등입니다.
 
 1. 연결이 끊기는 순간, 그 연결에서 처리 중이던 Agent 요청은 오류 `-32012` 로 끝납니다.
-2. 그 세션에 다음 요청이 오면 Gateway는 앱이 다시 연결되기를 기다립니다. 최대 `waitForDeviceMs` 이고, 기본 10초이며 서버별로 바꿀 수 있습니다.
+2. 그 세션에 다음 요청이 오면, 앱이 **방금 끊긴 경우에만**(끊긴 지 또는 Gateway가 시작한 지 `RECONNECT_GRACE_MS`, 기본 15초 안) Gateway가 재접속을 기다립니다. 최대 `waitForDeviceMs`(기본·최대 10초, 서버별 설정)입니다. 그 밖에는 기다리지 않고 바로 `-32010` 을 돌려줍니다(5.3.1).
 3. 앱이 다시 연결되면 Gateway는 그 새 연결로 **같은 `session` ID** 에 대해 다음을 보냅니다.
    - `open`
    - Agent가 처음 보냈던 `initialize` 요청. `id` 는 `"gw-resume-…"` 형식의 문자열로 바뀝니다.
@@ -379,11 +379,13 @@ Agent                            Gateway                                 App
 
 ### 5.1 Gateway의 투명성
 
-- Gateway는 JSON-RPC 메시지의 내용(method, params, result)을 **바꾸지 않습니다**. 단, 4.3의 재생된 `initialize` 는 `id` 만 바뀝니다.
-- Gateway가 대신 처리하는 메서드는 없습니다. `initialize`, `ping`, `tools/list` 를 포함한 모든 요청은 앱이 답해야 합니다.
-- 관리 UI 표시를 위해 다음 응답의 내용을 **읽어 저장** 합니다.
-  - `initialize` 응답의 `serverInfo`, `capabilities`
-  - `tools/list` 첫 페이지 응답의 `tools`
+- Gateway는 JSON-RPC 메시지의 내용(method, params, result)을 **바꾸지 않습니다**. 예외는 둘입니다.
+  - 4.3의 재생된 `initialize` 는 `id` 만 바뀝니다.
+  - Agent에게 가는 `initialize` 응답의 `capabilities` 에 `tools.listChanged: true`(prompts · resources 가 있으면 그쪽도)를 넣습니다(5.3.1).
+- 앱이 연결되어 있으면 `initialize`, `ping`, `tools/list` 를 포함한 모든 요청은 앱이 답합니다. 앱이 **연결되어 있지 않을 때만** Gateway가 `initialize` · `ping` · 목록 요청에 대신 답합니다(5.3.1).
+- 관리 UI 표시와 앱 미연결 시 대리 응답을 위해 다음 응답의 내용을 **읽어 저장** 합니다.
+  - `initialize` 응답의 `serverInfo`, `capabilities`, `instructions`
+  - `tools/list` · `prompts/list` · `resources/list` · `resources/templates/list` 의 첫 페이지(`nextCursor` 없는 경우)
 
 ### 5.2 앱이 지켜야 할 규칙
 
@@ -421,11 +423,47 @@ Agent                            Gateway                                 App
   - 관리 UI에서 서버의 한도를 늘립니다(최대 30분).
   - 작업을 “시작 → 상태 조회” 두 도구로 나눕니다.
 
+### 5.3.1 앱이 연결되어 있지 않을 때 (Gateway가 대신 답하는 것)
+
+Claude Desktop 같은 클라이언트는 시작할 때 `initialize` 가 실패하면 그 서버를 다시 연결하지 않습니다. 그래서 앱이 연결되어 있지 않으면 Gateway가 다음과 같이 답합니다.
+
+| Agent 요청 | 앱이 없을 때의 응답 |
+|---|---|
+| `initialize` | 앱이 마지막으로 보낸 `serverInfo` · `capabilities` · `instructions`. 저장된 값이 없으면 서버 이름과 빈 capabilities. `protocolVersion` 은 Agent가 요청한 값(지원하는 경우) |
+| `ping` | `{}` |
+| `tools/list` · `prompts/list` · `resources/list` · `resources/templates/list` (첫 페이지) | 앱이 마지막으로 보낸 목록, 없으면 빈 목록 |
+| 그 밖의 모든 요청(`tools/call` 등) | 바로 `-32010` (재접속 중일 때만 ≤ 10초 대기) |
+
+- 앱의 `initialize` 응답이든 Gateway의 대리 응답이든, Agent가 받는 `capabilities.tools.listChanged`(있으면 prompts · resources 도)는 항상 `true` 입니다.
+- 대리 `initialize` 로 시작한 세션도 앱이 연결되면 4.3 과 같이 `initialize` 가 재생되어 이어집니다.
+- 목록은 앱이 `nextCursor` 없이 한 번에 보낸 경우에만 저장합니다.
+
+**`notifications/tools/list_changed`** — Gateway는 다음 경우 그 서버의 열린 Agent 세션마다 이 알림을 GET 스트림으로 보냅니다.
+- 앱이 연결되어 `hello` 를 보냈을 때(`hello` 가 없으면 연결 2초 뒤). 저장된 capabilities 에 prompts · resources 가 있으면 `notifications/prompts/list_changed` · `notifications/resources/list_changed` 도 보냅니다.
+- 앱이 돌려준 목록이 저장된 목록과 다를 때(해시 비교). 그 목록을 받아 간 세션은 빼고 보냅니다.
+- 앱이 보낸 `list_changed` 는 그 세션에 그대로 전달합니다.
+
+**`-32010` 의 `error.data`**
+```json
+{
+  "code": -32010,
+  "message": "The app serving this MCP server is not connected to the gateway (last connected 2026-12-03T01:02:03.000Z). Open the app on your phone and keep the screen on. Turn on the connection in Settings > AI agent connection.",
+  "data": {
+    "lastConnectedAt": "2026-12-03T01:02:03.000Z",
+    "lastDisconnectedAt": "2026-12-03T01:05:00.000Z",
+    "lastDisconnectReason": "code 1001: going away",
+    "hint": "Open the app on your phone and keep the screen on. Turn on the connection in Settings > AI agent connection.",
+    "hintKo": "휴대폰에서 앱을 열어 화면을 켜 두세요. 설정 > AI 에이전트 연결에서 연결을 켜세요."
+  }
+}
+```
+한 번도 연결된 적이 없으면 `lastConnectedAt` 은 `null` 이고 메시지는 `(the app has never connected)` 입니다.
+
 ### 5.4 Gateway가 만드는 오류 (Agent가 받는 값)
 
 | 코드 | 상황 |
 |---|---|
-| `-32010` | 앱이 연결되어 있지 않음(대기 시간 안에 재접속 없음) |
+| `-32010` | 앱이 연결되어 있지 않음. 바로 돌려주며, 재접속 중일 때만 ≤ 10초 기다림. `data` 에 마지막 연결 시각 · 안내(5.3.1) |
 | `-32011` | 앱 응답 시간 초과 |
 | `-32012` | 응답 전에 앱 연결이 끊김 |
 | `-32013` | Gateway가 세션을 닫음 |
@@ -852,7 +890,8 @@ curl -sS http://localhost:8080/mcp/<slug> \
 | 1 | 앱 연결 후 Agent에서 `tools/list` → `tools/call` | 관리 UI 「요청 로그」에 `ok` 로 기록 |
 | 2 | 도구 실행 중 Agent에서 취소 | 앱 작업이 멈추고 응답을 보내지 않음 |
 | 3 | 관리 UI에서 앱 연결 「끊기」 → 바로 Agent에서 도구 호출 | 앱이 재접속하고, 재생된 `initialize` 에 응답한 뒤 도구 호출 성공. 이벤트에 `session.resumed` |
-| 4 | 앱을 종료한 채 Agent에서 도구 호출 | 대기 시간 뒤 `-32010` |
+| 4 | 앱을 종료한 채 Agent에서 도구 호출 | 1초 안에 `-32010`(마지막 연결 시각 · 안내). `initialize` · `tools/list` 는 마지막 값으로 성공 |
+| 4a | 앱을 종료한 채 Claude Desktop 시작 → 앱 실행 | 서버가 `failed` 가 되지 않고, 앱이 붙으면 `tools/list_changed` 를 받은 뒤 도구 호출 성공 |
 | 5 | 관리 UI에서 앱 토큰 폐기 | 앱이 close 4401을 받고 재접속하지 않으며 토큰 오류를 표시 |
 | 6 | 응답 시간 한도보다 오래 걸리는 도구 | Agent는 `-32011`, 앱은 `notifications/cancelled` 수신 |
 | 7 | 서로 다른 Agent 두 개가 동시에 같은 `id` 로 요청 | 두 세션 모두 올바른 결과 |

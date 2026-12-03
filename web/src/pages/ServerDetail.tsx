@@ -432,8 +432,11 @@ function SettingsForm({ server, ctx, onSaved, onDelete }: { server: Server; ctx:
           <Field label="요청 시간 한도(초)" hint={`비우면 기본값 ${def.requestTimeoutMs / 1000}초. 앱이 이 시간 안에 답하지 않으면 Agent에 오류를 돌려줍니다.`}>
             <input type="number" min={1} max={1800} step="any" value={f.requestTimeoutSec} onChange={(e) => set('requestTimeoutSec', e.target.value)} />
           </Field>
-          <Field label="앱 접속 대기(초)" hint={`비우면 기본값 ${def.waitForDeviceMs / 1000}초. 앱이 잠시 끊겼을 때 요청을 바로 실패시키지 않고 재접속을 기다립니다.`}>
-            <input type="number" min={0} max={120} step="any" value={f.waitForDeviceSec} onChange={(e) => set('waitForDeviceSec', e.target.value)} />
+          <Field
+            label="재접속 대기(초, 최대 10)"
+            hint={`비우면 기본값 ${def.waitForDeviceMs / 1000}초. 앱이 방금(15초 안에) 끊겨 재접속 중일 때만 요청이 이만큼 기다립니다. 앱이 꺼져 있으면 기다리지 않고 바로 -32010(마지막 연결 시각 · 재연결 안내)을 돌려주고, initialize · 도구 목록은 앱이 마지막으로 보낸 값으로 답합니다.`}
+          >
+            <input type="number" min={0} max={10} step="any" value={f.waitForDeviceSec} onChange={(e) => set('waitForDeviceSec', e.target.value)} />
           </Field>
           <Field label="로그에 남길 본문 최대 크기(KB)">
             <input type="number" min={0} max={4096} value={f.maxLoggedKb} onChange={(e) => set('maxLoggedKb', e.target.value)} />

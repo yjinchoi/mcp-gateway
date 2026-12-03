@@ -1,10 +1,12 @@
 import type { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import type { JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
+import { LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS, type JSONRPCMessage } from '@modelcontextprotocol/sdk/types.js';
 import { randomId } from '../lib/crypto.js';
 import type { DeviceConnection } from './deviceConnection.js';
 import {
+  CACHED_LIST_METHODS,
   GatewayErrors,
   idKey,
+  isCachedListMethod,
   isErrorResponse,
   isNotification,
   isRequest,
@@ -31,6 +33,17 @@ interface PendingAppRequest {
 
 export class OfflineError extends Error {}
 
+type Caps = Record<string, unknown>;
+
+/** Advertise list_changed so agents re-fetch lists after the app reconnects or updates. */
+export function withListChanged(capabilities: unknown): Caps {
+  const caps: Caps = { ...((capabilities as Caps) ?? {}) };
+  caps.tools = { ...((caps.tools as Caps) ?? {}), listChanged: true };
+  for (const k of ['prompts', 'resources'])
+    if (caps[k] && typeof caps[k] === 'object') caps[k] = { ...(caps[k] as Caps), listChanged: true };
+  return caps;
+}
+
 /**
  * One MCP session between an AI agent (over Streamable HTTP) and an app (over the tunnel).
  *
@@ -38,6 +51,11 @@ export class OfflineError extends Error {}
  * *session resume*: if the app's tunnel drops and comes back, the gateway replays the
  * agent's original `initialize` (+ `notifications/initialized`) on the new tunnel so the
  * agent's session survives app restarts, backgrounding and network changes.
+ *
+ * While no app is connected the gateway answers `initialize`, `ping` and the list methods
+ * itself from what the app last returned (so clients such as Claude Desktop do not mark the
+ * server as failed), fails everything else at once with `-32010`, and sends `list_changed`
+ * when the app comes back.
  */
 export class AgentSession {
   /** Id used inside the tunnel. Deliberately different from the agent-visible Mcp-Session-Id. */
@@ -111,12 +129,13 @@ export class AgentSession {
         this.protocolVersion = typeof params.protocolVersion === 'string' ? params.protocolVersion : null;
         this.clientInfo = (params.clientInfo as { name?: string; version?: string }) ?? null;
       }
+      if (!this.appAvailable() && this.answerOffline(key, msg)) return;
       let conn: DeviceConnection;
       try {
         conn = await this.ensureConnection(msg.method === 'initialize');
       } catch (e) {
-        const err = e instanceof OfflineError ? GatewayErrors.APP_OFFLINE : GatewayErrors.RESUME_FAILED;
-        this.failPending(key, err, e instanceof OfflineError ? 'offline' : 'error');
+        if (e instanceof OfflineError) this.failPending(key, this.gw.offlineError(this.serverId), 'offline');
+        else this.failPending(key, GatewayErrors.RESUME_FAILED, 'error');
         if (msg.method === 'initialize') this.closeSoon();
         return;
       }
@@ -150,6 +169,45 @@ export class AgentSession {
     }
   }
 
+  /** An app tunnel is open right now (no waiting). */
+  private appAvailable(): boolean {
+    return !!(this.connection?.isOpen || this.gw.pickConnection(this.serverId));
+  }
+
+  /**
+   * Answers what can be answered without the app: initialize (from the last handshake), ping and
+   * first pages of tools/prompts/resources lists (from the cache). Returns false otherwise.
+   */
+  private answerOffline(key: string, msg: JsonRpcRequest): boolean {
+    const row = this.gw.store.getServer(this.serverId);
+    let result: Record<string, unknown>;
+    if (msg.method === 'initialize') {
+      const requested = msg.params?.protocolVersion;
+      result = {
+        protocolVersion: typeof requested === 'string' && SUPPORTED_PROTOCOL_VERSIONS.includes(requested) ? requested : LATEST_PROTOCOL_VERSION,
+        capabilities: withListChanged(row?.capabilities),
+        serverInfo: row?.serverInfo ?? { name: row?.name || row?.slug || 'mcp-gateway', version: '0.0.0' },
+        ...(row?.instructions ? { instructions: row.instructions } : {}),
+      };
+      this.initCompleted = true; // the real handshake is replayed when the app connects
+    } else if (msg.method === 'ping') {
+      result = {};
+    } else if (isCachedListMethod(msg.method) && !msg.params?.cursor) {
+      const { list, key: field } = CACHED_LIST_METHODS[msg.method];
+      result = { [field]: row?.[list] ?? [] };
+    } else return false;
+    this.finishPending(key, { jsonrpc: '2.0', id: msg.id, result }, 'ok');
+    return true;
+  }
+
+  /** Server-initiated notification on the agent's standalone (GET) stream. */
+  notifyAgent(method: string): void {
+    if (this.closed || !this.initCompleted || !this.mcpSessionId) return;
+    const n = { jsonrpc: '2.0' as const, method };
+    this.gw.logNotification(this, 'app>agent', n);
+    void this.toAgent(n);
+  }
+
   /**
    * Returns an open tunnel with this session opened on it, (re)opening and replaying
    * the initialize handshake when the session moved to a new connection.
@@ -157,9 +215,7 @@ export class AgentSession {
   private ensureConnection(isInitialize: boolean): Promise<DeviceConnection> {
     if (this.connection?.isOpen && this.openedOn === this.connection) return Promise.resolve(this.connection);
     this.connecting ??= (async () => {
-      const cfg = this.gw.serverConfig(this.serverId);
-      const waitMs = cfg?.waitForDeviceMs ?? this.gw.config.defaultWaitForDeviceMs;
-      const conn = await this.gw.waitForConnection(this.serverId, waitMs);
+      const conn = await this.gw.waitForConnection(this.serverId, this.gw.connectionWaitMs(this.serverId));
       if (!conn) throw new OfflineError('app offline');
       if (this.closed) throw new Error('session closed');
       this.attach(conn);
@@ -238,13 +294,18 @@ export class AgentSession {
       }
       const p = this.pending.get(key);
       if (!p) return; // late response after timeout/cancel
-      if (p.request.method === 'initialize' && !isErrorResponse(msg)) {
+      const method = p.request.method;
+      if (method === 'initialize' && !isErrorResponse(msg)) {
         this.initCompleted = true;
         const r = (msg as { result: Record<string, unknown> }).result;
-        this.gw.store.saveServerHandshake(this.serverId, r.serverInfo, r.capabilities);
-      } else if (p.request.method === 'tools/list' && !isErrorResponse(msg) && !p.request.params?.cursor) {
-        const tools = (msg as { result: Record<string, unknown> }).result.tools;
-        if (Array.isArray(tools)) this.gw.store.saveServerTools(this.serverId, tools);
+        this.gw.store.saveServerHandshake(this.serverId, r.serverInfo, r.capabilities, r.instructions);
+        r.capabilities = withListChanged(r.capabilities);
+      } else if (isCachedListMethod(method) && !isErrorResponse(msg) && !p.request.params?.cursor) {
+        const { list, key: field } = CACHED_LIST_METHODS[method];
+        const items = (msg as { result: Record<string, unknown> }).result[field];
+        // Only single-page lists are cached; a paginated list cannot be served whole offline.
+        if (Array.isArray(items) && !(msg as { result: Record<string, unknown> }).result.nextCursor)
+          this.gw.saveList(this.serverId, list, items, this);
       }
       this.finishPending(key, msg, isErrorResponse(msg) ? 'error' : 'ok');
       if (p.request.method === 'initialize' && isErrorResponse(msg)) this.closeSoon();
@@ -287,10 +348,10 @@ export class AgentSession {
     if (response && status !== 'cancelled') void this.toAgent(response);
   }
 
-  private failPending(key: string, err: { code: number; message: string }, status: 'timeout' | 'offline' | 'disconnected' | 'error'): void {
+  private failPending(key: string, err: { code: number; message: string; data?: unknown }, status: 'timeout' | 'offline' | 'disconnected' | 'error'): void {
     const p = this.pending.get(key);
     if (!p) return;
-    const response: JsonRpcError = { jsonrpc: '2.0', id: p.request.id, error: { code: err.code, message: err.message } };
+    const response: JsonRpcError = { jsonrpc: '2.0', id: p.request.id, error: { code: err.code, message: err.message, ...(err.data === undefined ? {} : { data: err.data }) } };
     this.finishPending(key, response, status);
   }
 

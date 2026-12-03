@@ -9,7 +9,7 @@ import { loadConfig, type Config } from '../src/config.js';
 import { openMemoryDatabase } from '../src/db.js';
 import { createRuntime, type Runtime } from '../src/app.js';
 
-export async function startGateway(overrides: Partial<Config> = {}): Promise<{ rt: Runtime; base: string; wsBase: string }> {
+export async function startGateway(overrides: Partial<Config> = {}, listenPort = 0): Promise<{ rt: Runtime; base: string; wsBase: string }> {
   const base0 = loadConfig();
   const cfg: Config = {
     ...base0,
@@ -24,7 +24,7 @@ export async function startGateway(overrides: Partial<Config> = {}): Promise<{ r
     files: { ...base0.files, dir: fs.mkdtempSync(path.join(os.tmpdir(), 'mgw-files-')), ...overrides.files },
   };
   const rt = await createRuntime(cfg, openMemoryDatabase());
-  await rt.publicApp.listen({ host: '127.0.0.1', port: 0 });
+  await rt.publicApp.listen({ host: '127.0.0.1', port: listenPort });
   const port = (rt.publicApp.server.address() as AddressInfo).port;
   return { rt, base: `http://127.0.0.1:${port}`, wsBase: `ws://127.0.0.1:${port}` };
 }
@@ -40,6 +40,8 @@ export class FakeApp {
   frames: Json[] = [];
   sessions = new Set<string>();
   initializeCount = 0;
+  /** Tools returned by tools/list; change it to simulate an app update. */
+  toolNames = ['echo', 'slow', 'progress', 'ask', 'fail'];
   private waiting = new Map<string, (m: Json) => void>();
   private seq = 0;
 
@@ -120,7 +122,7 @@ export class FakeApp {
         return this.reply(s, m.id, {});
       case 'tools/list':
         return this.reply(s, m.id, {
-          tools: ['echo', 'slow', 'progress', 'ask', 'fail'].map((name) => ({ name, inputSchema: { type: 'object' } })),
+          tools: this.toolNames.map((name) => ({ name, inputSchema: { type: 'object' } })),
         });
       case 'tools/call': {
         const name = m.params.name;
@@ -161,6 +163,12 @@ export async function connectAgent(base: string, slug: string, key: string, capa
   });
   await client.connect(transport);
   return { client, transport };
+}
+
+/** True once the agent has its standalone GET stream open (where list_changed is delivered). */
+export function hasAgentStream(rt: Runtime, mcpSessionId: string | undefined): boolean {
+  const t = rt.gw.getSession(mcpSessionId ?? '')?.transport as any;
+  return !!t?._webStandardTransport?._streamMapping?.has('_GET_stream');
 }
 
 export const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));

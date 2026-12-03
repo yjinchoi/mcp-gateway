@@ -19,7 +19,8 @@ Gateway는 Agent의 요청을 터널로 앱에 넘기고 앱의 응답을 Agent�
 - **투명한 MCP 중계** — 요청, 응답, 알림을 모두 양방향으로 그대로 전달합니다. progress 알림, 취소, 앱→Agent 요청(sampling·elicitation 등)도 포함합니다.
 - **파일 중계** — KML·CSV·백업 같은 파일을 MCP 메시지에 싣지 않고, 1회용 URL로 앱과 Agent가 HTTPS로 직접 주고받습니다(만료·횟수·용량 제한, 서버별 격리).
 - **세션 유지** — 앱이 백그라운드로 가거나 네트워크가 바뀌어 터널이 끊겨도 Agent 세션은 살아 있습니다. 앱이 다시 접속하면 Gateway가 `initialize` 를 재생해 세션을 이어 줍니다.
-- **앱 재접속 대기** — 앱이 잠시 끊긴 사이 요청이 오면 바로 실패시키지 않고 설정한 시간(기본 10초)만큼 재접속을 기다립니다.
+- **앱 재접속 대기** — 앱이 방금(15초 안에) 끊겨 재접속 중일 때만 요청이 설정한 시간(기본·최대 10초)만큼 기다립니다.
+- **앱이 꺼져 있어도 연결 유지** — 앱이 연결되어 있지 않으면 `initialize` · `tools/list`(prompts·resources 목록 포함)는 앱이 마지막으로 보낸 값으로 답하고(`listChanged: true`), 도구 호출은 기다리지 않고 바로 `-32010` 에 마지막 연결 시각과 재연결 안내를 담아 돌려줍니다. 앱이 다시 붙거나 도구 목록이 바뀌면 열린 Agent 세션에 `notifications/tools/list_changed` 를 보냅니다.
 - **시간 한도와 취소** — 앱이 응답하지 않으면 Agent에 오류를 돌려주고, 앱에는 `notifications/cancelled` 를 보냅니다.
 - **Web UI 관리**
   - 서버 등록·설정, 앱 토큰과 Agent API 키 발급·폐기
@@ -164,7 +165,8 @@ docker compose up -d
 | `ADMIN_USERNAME` / `ADMIN_PASSWORD` | admin / auto | 빈 DB에서 처음 만드는 관리자. 비밀번호는 12자 이상, `auto` 면 1회용 비밀번호를 로그에 출력. 계정이 이미 있으면 무시 |
 | `ADMIN_SESSION_TTL_HOURS` | 12 | 관리자 로그인 최대 유지 시간 (2시간 미사용 시 만료) |
 | `REQUEST_TIMEOUT_MS` | 60000 | 앱 응답 시간 한도 기본값 (서버별로 변경 가능) |
-| `WAIT_FOR_DEVICE_MS` | 10000 | 앱 재접속 대기 기본값 (서버별로 변경 가능) |
+| `WAIT_FOR_DEVICE_MS` | 10000 | 재접속 중인 앱을 기다리는 시간 기본값, 최대 10000 (서버별로 변경 가능) |
+| `RECONNECT_GRACE_MS` | 15000 | 앱이 끊긴 뒤(또는 Gateway 시작 뒤) 이 시간 안이면 「재접속 중」으로 보고 기다림. 그 밖에는 바로 `-32010` |
 | `SESSION_IDLE_TIMEOUT_MS` | 3600000 | Agent 세션 유휴 만료 |
 | `DEFAULT_RATE_LIMIT_PER_MIN` | 600 | API 키별 분당 요청 한도 기본값 (0 = 무제한) |
 | `LOG_RETENTION_DAYS` / `LOG_MAX_ROWS` | 14 / 500000 | 로그 보존 기간과 최대 행 수 |
@@ -202,6 +204,7 @@ Claude Desktop의 「커넥터 → 사용자 지정 커넥터」는 Anthropic �
    - **MCP 서버 URL**: 관리 UI의 「Agent용 MCP URL」. 예: `https://gw.example.com/mcp/my-app`
    - **API 키**: 관리 UI의 「Agent API 키」에서 발급한 `mgw_key_…`
 4. **설치 확인**: **설치** 를 누르면 끝입니다. 설정 → 확장 프로그램에서 켜고 끄거나 값을 바꿀 수 있습니다.
+5. **업데이트**: 새 `.mcpb` 를 받아 같은 방법으로 열면 기존 확장을 덮어씁니다. URL·키는 유지됩니다. 설치 뒤 Claude Desktop을 한 번 다시 시작하세요.
 
 조직에서 관리하는 Claude Desktop은 관리자 정책으로 직접 만든 확장 설치를 막을 수 있습니다.
 
@@ -229,6 +232,7 @@ node desktop-extension/build.mjs --name flextrip --display-name "FlexTrip" \
 ```
 - `command` 에는 `which node` 로 확인한 절대 경로를 씁니다. Claude Desktop은 셸 PATH(nvm 등)를 읽지 않습니다.
 - 로그는 `~/Library/Logs/Claude/mcp-server-<이름>.log` 에 남습니다. `Unauthorized (HTTP 401)` 이 나오면 키, slug, 키의 접근 서버를 확인하세요.
+- 브리지(확장 포함)는 Gateway에 잠시 닿지 않아도 시작에 실패하지 않습니다. `initialize` 를 몇 번 다시 시도한 뒤, 마지막으로 받은 응답(`~/.cache/mcp-gateway-bridge/`)이나 최소 응답으로 답하고 뒤에서 계속 다시 붙습니다. 다시 붙으면 Claude Desktop에 `notifications/tools/list_changed` 를 보내 도구 목록을 새로 받게 합니다. 앱 미연결 오류(`-32010`)에는 한국어 재연결 안내를 덧붙입니다.
 - `mcp-remote` 는 이 Gateway에서 쓸 수 없습니다. 연결 전에 헤더 없이 확인 요청을 보내 401을 받고, OAuth 등록을 시도하다가 실패합니다.
 
 ## 앱에 붙이기

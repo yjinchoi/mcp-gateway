@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Config } from '../config.js';
-import type { Store } from '../store.js';
+import { MAX_WAIT_FOR_DEVICE_MS, type Store } from '../store.js';
 import type { Gateway } from '../gateway/gateway.js';
 import type { LiveBus, LogWriter } from '../logging.js';
 import { hashPassword } from '../lib/crypto.js';
@@ -32,7 +32,7 @@ const serverBody = z.object({
   description: z.string().max(2000).optional(),
   enabled: z.boolean().optional(),
   requestTimeoutMs: z.number().int().min(1000).max(30 * 60_000).nullable().optional(),
-  waitForDeviceMs: z.number().int().min(0).max(120_000).nullable().optional(),
+  waitForDeviceMs: z.number().int().min(0).max(MAX_WAIT_FOR_DEVICE_MS).nullable().optional(),
   logPayloads: z.boolean().optional(),
   maxLoggedPayloadBytes: z.number().int().min(0).max(4 * 1024 * 1024).optional(),
   filesRequireApiKey: z.boolean().optional(),
@@ -91,6 +91,10 @@ export function registerAdminRoutes(
     return store.listServers().map((s) => ({
       ...s,
       tools: undefined,
+      prompts: undefined,
+      resources: undefined,
+      resourceTemplates: undefined,
+      instructions: undefined,
       toolCount: s.tools?.length ?? null,
       online: status.connections.filter((c) => c.serverId === s.id).length,
       sessions: status.sessions.filter((x) => x.serverId === s.id).length,
