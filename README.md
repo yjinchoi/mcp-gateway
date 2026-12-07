@@ -129,6 +129,7 @@ claude mcp add --transport http demo http://localhost:8080/mcp/<slug> --header "
    - HTTPS로 접속하면 HTTPS 전용 쿠키를 씁니다.
 5. **외부(HTTPS) 공개**: 둘 중 하나를 씁니다.
    - **Tailscale Serve**: `tailscale serve --bg http://127.0.0.1:8080`. 관리 UI까지 HTTPS로 쓰려면 `--https=8443 http://127.0.0.1:8081` 도 엽니다.
+     - tailnet 밖(예: App Store 심사관)에서도 접속해야 하면 같은 주소에 **Tailscale Funnel** 을 켭니다. 관리 UI 포트는 공개하지 않습니다. 절차는 [`docs/APP_REVIEW.md`](docs/APP_REVIEW.md#공개-https-주소-만들기-tailscale-funnel)를 보세요.
    - **DSM 역방향 프록시**: HTTPS → `localhost:8080` 으로 연결하고, 사용자 지정 헤더에서 **WebSocket** 을 추가합니다.
 
 ## 운영 배포 (HTTPS)

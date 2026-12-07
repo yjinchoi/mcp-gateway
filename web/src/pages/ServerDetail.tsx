@@ -462,7 +462,7 @@ function SettingsForm({ server, ctx, onSaved, onDelete }: { server: Server; ctx:
           <Toggle
             checked={f.testConsole}
             onChange={(v) => set('testConsole', v)}
-            label="시험 콘솔(Test console) 공개 — /console/<slug> 페이지에서 이 서버의 API 키로 로그인해 AI 없이 도구를 호출합니다(App Review용). 운영 서버에서는 끄세요."
+            label="시험 콘솔(Test console) 공개 — /console/<slug> 페이지에서 이 서버의 API 키로 로그인해 AI 없이 도구를 호출합니다(App Review용). 심사가 끝나면 끄세요."
           />
           <ErrorText error={err} />
           <div className="form-actions">

@@ -40,9 +40,10 @@ App Store 심사관은 AI 에이전트 계정이 없습니다. 그래서 심사�
 
 ## 준비 절차 (관리자)
 
-1. **게이트웨이 주소 확인** — `PUBLIC_URL` 이 심사관이 여는 주소(예: `https://gw.example.com`)와 정확히 같아야 합니다.
+1. **게이트웨이 주소 확인** — 심사관은 tailnet · 사내망에 들어올 수 없으므로 게이트웨이가 **인터넷에서 열리는 https 주소**를 가져야 합니다. Tailscale로만 열어 둔 게이트웨이는 아래 「공개 https 주소 만들기」를 먼저 합니다.
+   - `PUBLIC_URL` 이 심사관이 여는 주소(예: `https://gw.example.com`)와 정확히 같아야 합니다.
    - 콘솔 요청의 브라우저 Origin을 이 값과 비교하기 때문입니다. 비워 두면 리버스 프록시가 넘긴 Host/X-Forwarded-* 로 판단합니다.
-   - 운영 게이트웨이와 따로, 심사 전용 게이트웨이(컨테이너)를 두는 것을 권장합니다.
+   - 리버스 프록시(Tailscale Funnel 포함) 뒤에 있으면 `TRUST_PROXY=true` 로 둡니다. 그래야 분당 한도 · 실패 차단이 실제 클라이언트 IP 기준으로 동작합니다.
 2. **새 서버** — 관리 UI > 서버 > 새 서버. 예: 이름 `FlexTrip (App Review)`, slug `flextrip-review`. 심사용 데이터만 쓰는 별도 서버로 만듭니다.
 3. **앱 토큰 발급** — 서버 상세 > 앱 토큰 > 발급(라벨 예: `App Review iPhone`). 원문은 발급할 때 한 번만 보이니 바로 심사 메모에 옮깁니다.
 4. **API 키 발급** — API 키 > 새 키. 라벨 예: `App Review`. **이 서버만** 허용하고, 만료일(예: 심사 예상 기간 + 2주)과 분당 요청 한도(예: 60)를 둡니다.
@@ -64,11 +65,57 @@ App Store 심사관은 AI 에이전트 계정이 없습니다. 그래서 심사�
 1. API 키를 **폐기**합니다(API 키 > 폐기). 열린 콘솔 세션도 바로 끊깁니다.
 2. 앱 토큰을 **폐기**합니다(서버 상세 > 앱 토큰 > 폐기). 앱의 터널도 바로 끊깁니다.
 3. 서버 설정에서 시험 콘솔을 **끕니다**. 서버를 다시 쓰지 않으면 서버를 **비활성화**하거나 삭제합니다.
-4. 심사 전용 게이트웨이였다면 컨테이너를 내리고 데이터 폴더를 지웁니다.
+4. 더 이상 인터넷에 열어 둘 필요가 없으면 공개를 닫습니다. Tailscale Funnel이면 `sudo tailscale funnel --https=443 off` 입니다(tailnet 안 접속은 그대로 남습니다).
+
+## 공개 https 주소 만들기 (Tailscale Funnel)
+
+게이트웨이를 `tailscale serve` 로 tailnet 안에만 열어 두었다면, 같은 `https://<기기>.<tailnet>.ts.net` 주소에 Funnel을 켜서 인터넷에 공개할 수 있습니다. 주소가 그대로이므로 `PUBLIC_URL` 과 앱 설정을 바꿀 필요가 없고, 인증서는 Tailscale이 발급합니다. 공유기 포트포워딩이나 도메인도 필요 없습니다.
+
+Funnel은 **포트 단위**로 켜고, 쓸 수 있는 포트는 443 · 8443 · 10000 뿐입니다. 게이트웨이(8080)를 연 포트만 켜고, 관리 UI(8081) 포트는 tailnet 안에만 둡니다.
+
+1. **tailnet 정책에 funnel 권한 추가** — Tailscale 관리 콘솔 > Access controls > JSON editor에서 최상위에 아래 블록을 넣고 저장합니다(이미 `nodeAttrs` 가 있으면 항목만 추가).
+
+   ```jsonc
+   "nodeAttrs": [
+     {
+       "target": ["autogroup:member"],
+       "attr":   ["funnel"],
+     },
+   ],
+   ```
+
+   권한만으로는 아무것도 공개되지 않습니다. 실제로 열리는 것은 다음 단계에서 Funnel을 켠 포트뿐입니다. 이 단계를 건너뛰면 다음 명령이 「Funnel is not enabled」와 함께 켜는 링크를 출력하므로, 그 링크로 켜도 됩니다.
+2. **게이트웨이 포트에 Funnel 켜기** — 게이트웨이가 도는 기기(예: NAS에 SSH)에서 실행합니다. Synology 패키지에서 `tailscale` 이 PATH에 없으면 `/var/packages/Tailscale/target/bin/tailscale` 을 씁니다.
+
+   ```bash
+   sudo tailscale funnel --bg --https=443 http://127.0.0.1:8080
+   sudo tailscale funnel status
+   ```
+
+   status가 아래처럼 게이트웨이 포트만 `Funnel on`, 관리 UI 포트는 `tailnet only` 이면 됩니다. `--bg` 설정은 재부팅 · 패키지 재시작 뒤에도 유지됩니다.
+
+   ```
+   https://<기기>.<tailnet>.ts.net (Funnel on)
+   |-- / proxy http://127.0.0.1:8080
+
+   https://<기기>.<tailnet>.ts.net:8443 (tailnet only)
+   |-- / proxy http://127.0.0.1:8081
+   ```
+3. **밖에서 확인** — Tailscale을 끈 휴대폰(LTE)에서 `https://<기기>.<tailnet>.ts.net/healthz` 가 `{"ok":true}` 인지 봅니다. 같은 주소의 `:8443` 은 열리지 않아야 합니다. tailnet 안의 컴퓨터로 확인할 때는 공용 DNS로 찾은 주소로 직접 붙어 봅니다.
+
+   ```bash
+   H=<기기>.<tailnet>.ts.net
+   IP=$(dig +short @8.8.8.8 "$H" A | head -1)
+   curl -s --resolve "$H:443:$IP" "https://$H/healthz"        # {"ok":true}
+   curl -s -m 10 --resolve "$H:8443:$IP" "https://$H:8443/"   # 연결 실패여야 함
+   ```
+4. **`TRUST_PROXY=true` 확인** — Funnel을 거친 요청은 모두 Tailscale 프록시에서 들어오므로, 이 값이 꺼져 있으면 모든 사용자가 같은 IP로 보여 한도 · 차단이 함께 걸립니다.
+
+Funnel을 켜면 그 게이트웨이의 모든 서버 slug의 MCP · 앱 엔드포인트가 인터넷에서 보입니다. 모두 API 키 · 앱 토큰이 있어야 쓸 수 있지만, 쓰지 않는 서버는 비활성화하고 키에는 만료일과 한도를 둡니다.
 
 ## 보안 메모
 
-- 콘솔은 서버별로 기본 꺼짐입니다. 운영 서버에서는 켜지 마세요.
+- 콘솔은 서버별로 기본 꺼짐입니다. 심사할 때만 켜고, 심사가 끝나면 끄세요.
 - 콘솔 페이지는 인라인 스크립트가 없는 엄격한 CSP(`script-src 'self'`, `connect-src 'self'`)를 씁니다. 다른 사이트의 프레임 안에서는 열리지 않습니다(`frame-ancestors 'none'`, `X-Frame-Options: DENY`). 응답은 캐시하지 않습니다(`no-store`).
 - MCP 엔드포인트는 원래 브라우저 Origin을 거부합니다. 예외는 콘솔을 켠 서버에 **게이트웨이 자신의 주소**에서 온 요청 하나뿐이고, 이때도 API 키가 있어야 합니다.
 - 키 인증에 반복해서 실패한 IP는 1분 동안 차단합니다. 없는 서버 · 콘솔을 끈 서버 · 비활성 서버는 모두 같은 404를 돌려줍니다.
