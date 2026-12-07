@@ -1,4 +1,4 @@
-# 작업 인계 (2026-12-04)
+# 작업 인계 (2026-12-07 갱신)
 
 새 개발 환경(맥)에서 이 저장소 작업을 이어 가기 위한 메모입니다. 공개 저장소이므로 서버 주소 · 토큰 · 개인 환경 정보는 적지 않습니다. 그런 값은 운영자의 로컬 메모(Claude 메모리 등)나 관리 UI에서 확인합니다.
 
@@ -6,14 +6,19 @@
 
 | 항목 | 상태 |
 |---|---|
-| main | `e1a3ddf` 시험 콘솔(#2) 위에 이 문서 커밋. origin/main 과 같음 |
+| main | `1c12a43` Funnel 문서 · 토글 문구 위에 이 문서 갱신 커밋. origin/main 과 같음 |
 | 이슈 #1 (앱 미연결 즉시 `-32010` · 캐시 initialize · list_changed) | 완료, 닫힘. 태그 `v0.4.0` |
 | 이슈 #2 (App Review용 시험 콘솔 `/console/<slug>`) | 완료, 닫힘. 버전 태그는 아직 없음 |
 | 테스트 | vitest 52/52 통과 (`test/console.test.ts` 9개 포함) |
-| CI 이미지 | main 푸시마다 `yjinchoi/mcp-gateway:latest`(Docker Hub)와 `ghcr.io/yjinchoi/mcp-gateway:latest` 발행. 현재 `latest` = `sha-e1a3ddf` |
-| NAS 게이트웨이 (Container Manager) | 2026-12-04 `latest`(`sha-e1a3ddf`)로 재배포 완료. `/healthz` · `/console-assets/console.js` 200, 설정에 「시험 콘솔」 토글 확인(꺼 둠). `TRUST_PROXY=true` |
+| CI 이미지 | main 푸시마다 `yjinchoi/mcp-gateway:latest`(Docker Hub)와 `ghcr.io/yjinchoi/mcp-gateway:latest` 발행. 현재 `latest` = `sha-1c12a43` |
+| NAS 게이트웨이 (Container Manager) | 2026-12-07 `sha-1c12a43`로 재배포 완료(12-04에 `sha-e1a3ddf`). `/healthz` · `/console-assets/console.js` 200, 설정에 「시험 콘솔」 토글(새 문구, 꺼 둠). `TRUST_PROXY=true` |
 | 공개 https | 2026-12-04 Tailscale Funnel을 게이트웨이 포트(:443)에만 켬. tailnet 밖(LTE)에서 `/healthz` 확인. 관리 UI 포트(:8443)는 tailnet 전용. 절차는 `docs/APP_REVIEW.md` 「공개 https 주소 만들기」 |
 | 원격 브랜치 | `feature/test-console`, `fix/offline-connection` 은 main에 모두 들어감(삭제해도 됨) |
+
+NAS 재배포 방법(Container Manager): 이미지 목록에 「업데이트 사용 가능」이 보이면 그것을 누르면 됩니다. DSM이 새 `latest` 를 아직 감지하지 못했으면 다음 순서로 합니다.
+1. 이미지 › 작업 › 가져오기 › URL에서 추가 › `https://hub.docker.com/r/yjinchoi/mcp-gateway` › 태그 `latest`
+2. 컨테이너 `mcp-gateway` 중지 › 작업 › 재설정(같은 설정으로 새 `latest` 이미지에서 다시 만듦) › 시작
+3. `/healthz` 200 확인. 데이터는 호스트 폴더를 `/data` 에 마운트해 두었으므로 그대로 남습니다.
 
 게이트웨이를 「운영용」과 「심사용」으로 나누지 않습니다. 모든 게이트웨이는 개인용이면서 심사에도 쓰입니다.
 
