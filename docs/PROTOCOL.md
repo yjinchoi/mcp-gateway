@@ -65,6 +65,7 @@ iOS 앱은 다른 앱이나 외부에서 들어오는 연결을 받을 수 없�
 
 - 앱은 **터널 세션마다 독립된 MCP 서버 세션** 을 유지해야 합니다(협상된 프로토콜 버전, 클라이언트 정보, 진행 중 요청 등).
 - JSON-RPC `id` 는 터널 세션 안에서만 유일합니다. 서로 다른 세션에 같은 `id` 가 동시에 올 수 있습니다.
+- 한 터널 세션 안에서 앱이 **아직 처리 중인** `id` 를 Gateway가 다시 보내지 않습니다. Agent가 처리 중인 `id` 를 다시 쓰면(저장해 둔 세션을 이어 쓰며 `id` 를 0부터 다시 세는 클라이언트) Gateway는 앞 요청에 `notifications/cancelled` 를 보내고, 새 요청을 `"gw-…"` 형식의 문자열 `id` 로 바꿔 보냅니다(5.1).
 
 ---
 
@@ -379,8 +380,9 @@ Agent                            Gateway                                 App
 
 ### 5.1 Gateway의 투명성
 
-- Gateway는 JSON-RPC 메시지의 내용(method, params, result)을 **바꾸지 않습니다**. 예외는 둘입니다.
+- Gateway는 JSON-RPC 메시지의 내용(method, params, result)을 **바꾸지 않습니다**. 예외는 셋입니다.
   - 4.3의 재생된 `initialize` 는 `id` 만 바뀝니다.
+  - Agent 요청의 `id` 가 그 세션에서 앱이 아직 처리 중이거나 Gateway가 기다리기를 그만둔(시간 초과 · 취소) 요청의 `id` 와 같으면, 그 요청은 `"gw-…"` 문자열 `id` 로 바뀌어 앱에 갑니다. 앱의 응답 · `relatedRequestId` · `notifications/cancelled` 의 `requestId` 는 Gateway가 Agent의 원래 `id` 로 되돌립니다. Gateway가 기다리기를 그만둔 요청에 앱이 늦게 보낸 응답과 알림은 버립니다.
   - Agent에게 가는 `initialize` 응답의 `capabilities` 에 `tools.listChanged: true`(prompts · resources 가 있으면 그쪽도)를 넣습니다(5.3.1).
 - 앱이 연결되어 있으면 `initialize`, `ping`, `tools/list` 를 포함한 모든 요청은 앱이 답합니다. 앱이 **연결되어 있지 않을 때만** Gateway가 `initialize` · `ping` · 목록 요청에 대신 답합니다(5.3.1).
 - 관리 UI 표시와 앱 미연결 시 대리 응답을 위해 다음 응답의 내용을 **읽어 저장** 합니다.

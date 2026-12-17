@@ -19,7 +19,10 @@ import {
 import type { Gateway } from './gateway.js';
 
 interface PendingRequest {
+  /** The agent's request, with the agent's own id (used for logs and the response). */
   request: JsonRpcRequest;
+  /** Id this request carries on the tunnel. The agent's id unless that id is still busy at the app. */
+  wireId: RpcId;
   startedAt: number;
   connection: DeviceConnection | null;
   timer: NodeJS.Timeout;
@@ -74,7 +77,15 @@ export class AgentSession {
   private initRequest: JsonRpcRequest | null = null;
   private initCompleted = false;
   private initializedNotified = false;
+  /** Agent requests waiting for the app, by tunnel (wire) id key. */
   private readonly pending = new Map<string, PendingRequest>();
+  /** Agent id key → wire id key of the pending request that currently owns that agent id. */
+  private readonly byAgentId = new Map<string, string>();
+  /**
+   * Wire id keys the gateway stopped waiting for (timed out, cancelled, superseded) while the app
+   * may still be working on them. Their late responses are dropped and the ids are not reused.
+   */
+  private readonly abandoned = new Set<string>();
   private readonly appPending = new Map<string, PendingAppRequest>();
   private readonly progress = new Map<string, RpcId>();
   private readonly internal = new Map<string, (m: JsonRpcMessage) => void>();
@@ -112,9 +123,17 @@ export class AgentSession {
       this.requestCount++;
       const cfg = this.gw.serverConfig(this.serverId);
       const timeoutMs = cfg?.requestTimeoutMs ?? this.gw.config.defaultRequestTimeoutMs;
-      const key = idKey(msg.id);
+      const agentKey = idKey(msg.id);
+      // A client that resumes a session with its stored Mcp-Session-Id may count ids from 0 again
+      // while an older request with the same id is still pending. The newest request wins: the old
+      // one is abandoned (its HTTP stream is already re-bound to the new request by the transport).
+      const prev = this.byAgentId.get(agentKey);
+      if (prev) this.supersede(prev);
+      const wireId: RpcId = this.pending.has(agentKey) || this.abandoned.has(agentKey) ? `gw-${randomId(8)}` : msg.id;
+      const key = idKey(wireId);
       const p: PendingRequest = {
         request: msg,
+        wireId,
         startedAt: Date.now(),
         connection: null,
         timer: setTimeout(() => this.onTimeout(key), timeoutMs),
@@ -125,6 +144,7 @@ export class AgentSession {
         this.progress.set(String(pt), msg.id);
       }
       this.pending.set(key, p);
+      this.byAgentId.set(agentKey, key);
       if (msg.method === 'initialize') {
         this.initRequest = msg;
         const params = msg.params ?? {};
@@ -141,21 +161,27 @@ export class AgentSession {
         if (msg.method === 'initialize') this.closeSoon();
         return;
       }
-      if (!this.pending.has(key)) return; // timed out / cancelled while waiting for the app
+      if (this.pending.get(key) !== p) return; // timed out / cancelled / superseded while waiting for the app
       p.connection = conn;
-      conn.send({ type: 'message', session: this.tunnelId, message: msg });
+      conn.send({ type: 'message', session: this.tunnelId, message: wireId === msg.id ? msg : { ...msg, id: wireId } });
       return;
     }
 
     if (isNotification(msg)) {
       if (msg.method === 'notifications/initialized') this.initializedNotified = true;
+      let out: JsonRpcMessage = msg;
       if (msg.method === 'notifications/cancelled') {
         const rid = msg.params?.requestId;
-        if (typeof rid === 'string' || typeof rid === 'number') this.finishPending(idKey(rid), null, 'cancelled');
+        const wireKey = typeof rid === 'string' || typeof rid === 'number' ? this.byAgentId.get(idKey(rid)) : undefined;
+        const p = wireKey ? this.pending.get(wireKey) : undefined;
+        if (!wireKey || !p) return; // unknown or finished request: nothing to cancel at the app
+        if (p.wireId !== rid) out = { ...msg, params: { ...msg.params, requestId: p.wireId } };
+        if (p.connection) this.abandoned.add(wireKey);
+        this.finishPending(wireKey, null, 'cancelled');
       }
       this.gw.logNotification(this, 'agent>app', msg);
       const conn = this.connection?.isOpen ? this.connection : null;
-      if (conn && this.openedOn === conn) conn.send({ type: 'message', session: this.tunnelId, message: msg });
+      if (conn && this.openedOn === conn) conn.send({ type: 'message', session: this.tunnelId, message: out });
       return;
     }
 
@@ -294,8 +320,9 @@ export class AgentSession {
         internal(msg);
         return;
       }
+      if (this.abandoned.delete(key)) return; // late response for a request the gateway gave up on
       const p = this.pending.get(key);
-      if (!p) return; // late response after timeout/cancel
+      if (!p) return;
       const method = p.request.method;
       if (method === 'initialize' && !isErrorResponse(msg)) {
         this.initCompleted = true;
@@ -314,14 +341,24 @@ export class AgentSession {
       return;
     }
 
+    // relatedRequestId is a wire id: map it back to the agent's id. Messages about a request the
+    // gateway gave up on must not reach the agent's stream for that id (it may belong to a newer request).
+    let related: RpcId | undefined;
+    if (relatedRequestId !== undefined) {
+      const k = idKey(relatedRequestId);
+      if (this.abandoned.has(k)) {
+        if (isNotification(msg)) return;
+      } else related = this.pending.get(k)?.request.id ?? relatedRequestId;
+    }
+
     if (isRequest(msg)) {
       this.appPending.set(idKey(msg.id), { request: msg, startedAt: Date.now() });
-      void this.toAgent(msg, relatedRequestId);
+      void this.toAgent(msg, related);
       return;
     }
 
     if (isNotification(msg)) {
-      let rel = relatedRequestId;
+      let rel = related;
       if (rel === undefined && msg.method === 'notifications/progress') {
         const pt = msg.params?.progressToken;
         if (pt !== undefined) rel = this.progress.get(String(pt));
@@ -345,9 +382,30 @@ export class AgentSession {
     if (!p) return;
     this.pending.delete(key);
     clearTimeout(p.timer);
-    if (p.progressToken !== undefined) this.progress.delete(String(p.progressToken));
+    const agentKey = idKey(p.request.id);
+    if (this.byAgentId.get(agentKey) === key) this.byAgentId.delete(agentKey);
+    if (p.progressToken !== undefined && this.progress.get(String(p.progressToken)) === p.request.id) this.progress.delete(String(p.progressToken));
+    if (response && 'id' in response && response.id !== p.request.id) response = { ...response, id: p.request.id } as JsonRpcMessage;
     this.gw.logRequest(this, 'agent>app', p.request, response, p.startedAt, status, p.connection?.id ?? this.connection?.id ?? null);
     if (response && status !== 'cancelled') void this.toAgent(response);
+  }
+
+  /**
+   * A new agent request reused the id of this still-pending one. Stop waiting for the old one,
+   * tell the app to stop working on it, and drop whatever it still sends for it.
+   */
+  private supersede(key: string): void {
+    const p = this.pending.get(key);
+    if (!p) return;
+    if (p.connection) {
+      this.abandoned.add(key);
+      p.connection.send({
+        type: 'message',
+        session: this.tunnelId,
+        message: { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: p.wireId, reason: 'superseded by a new request with the same id' } },
+      });
+    }
+    this.finishPending(key, null, 'cancelled');
   }
 
   private failPending(key: string, err: { code: number; message: string; data?: unknown }, status: 'timeout' | 'offline' | 'disconnected' | 'error'): void {
@@ -362,10 +420,11 @@ export class AgentSession {
     if (!p) return;
     this.failPending(key, GatewayErrors.TIMEOUT, 'timeout');
     // Tell the app to stop working on it.
+    if (p.connection) this.abandoned.add(key);
     p.connection?.send({
       type: 'message',
       session: this.tunnelId,
-      message: { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: p.request.id, reason: 'gateway timeout' } },
+      message: { jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: p.wireId, reason: 'gateway timeout' } },
     });
   }
 
@@ -377,6 +436,7 @@ export class AgentSession {
       if (p.connection === conn) this.failPending(key, GatewayErrors.APP_DISCONNECTED, 'disconnected');
     }
     this.appPending.clear();
+    this.abandoned.clear(); // the app forgot them with the connection
     for (const [key, resolve] of this.internal) {
       this.internal.delete(key);
       resolve({ jsonrpc: '2.0', id: null, error: { code: GatewayErrors.APP_DISCONNECTED.code, message: 'disconnected' } });

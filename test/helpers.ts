@@ -52,6 +52,14 @@ export class FakeApp {
   checkSessions = new Set<string>();
   /** tools/list calls from the gateway's tool check. */
   toolChecks = 0;
+  /** `hold` calls the app is still working on (key: session|id). Like the real app, a second request with an in-flight id is rejected. */
+  held = new Map<string, { session: string; id: unknown }>();
+  /** Requests the app rejected as `Duplicate request id in flight`. */
+  duplicateRejects = 0;
+  /** `requestId`s of notifications/cancelled the app received. */
+  cancelled: unknown[] = [];
+  /** Ids of every tools/call the app received. */
+  callIds: unknown[] = [];
   private waiting = new Map<string, (m: Json) => void>();
   private seq = 0;
 
@@ -105,6 +113,12 @@ export class FakeApp {
     });
   }
 
+  /** Answers every held `hold` call (late responses, possibly for requests the gateway gave up on). */
+  releaseHeld(text = 'held-done') {
+    for (const { session, id } of this.held.values()) this.reply(session, id, { content: [{ type: 'text', text }] });
+    this.held.clear();
+  }
+
   private reply(session: string, id: unknown, result: Json) {
     this.send({ type: 'message', session, message: { jsonrpc: '2.0', id, result } });
   }
@@ -124,7 +138,18 @@ export class FakeApp {
       this.waiting.get(String(m.id))?.(m);
       return;
     }
-    if (m.id === undefined) return; // notification
+    if (m.id === undefined) {
+      if (m.method === 'notifications/cancelled') {
+        this.cancelled.push(m.params?.requestId);
+        this.held.delete(`${s}|${typeof m.params?.requestId}:${m.params?.requestId}`);
+      }
+      return; // notification
+    }
+    const inflightKey = `${s}|${typeof m.id}:${m.id}`;
+    if (this.held.has(inflightKey)) {
+      this.duplicateRejects++;
+      return this.send({ type: 'message', session: s, message: { jsonrpc: '2.0', id: m.id, error: { code: -32600, message: 'Duplicate request id in flight' } } });
+    }
     switch (m.method) {
       case 'initialize':
         if (!check) this.initializeCount++;
@@ -145,6 +170,11 @@ export class FakeApp {
         });
       case 'tools/call': {
         const name = m.params.name;
+        this.callIds.push(m.id);
+        if (name === 'hold') {
+          this.held.set(inflightKey, { session: s, id: m.id });
+          return;
+        }
         const extra = this.extraTools[name];
         if (extra) return this.reply(s, m.id, extra(m.params.arguments ?? {}));
         if (name === 'echo') return this.reply(s, m.id, { content: [{ type: 'text', text: JSON.stringify(m.params.arguments) }] });
